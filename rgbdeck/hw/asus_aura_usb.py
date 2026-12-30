@@ -56,20 +56,22 @@ COLOR_EFFECTS = {1, 2, 3, 7, 9}
 class AuraMainboard:
     def __init__(self, path: str, name: str):
         self.hid = HidDevice(path)
-        self.hid.drain()
-        self.version = self._query(0x82, expect=0x02)
-        table = self._query(0xB0, expect=0x30)
-        if table is None:
+        try:
+            self.hid.drain()
+            self.version = self._query(0x82, expect=0x02)
+            table = self._query(0xB0, expect=0x30)
+            if table is None or len(table) < 4 + 0x1E:
+                raise DeviceError("Aura controller did not return its config table")
+            cfg = table[4:64]
+            self.num_leds = cfg[0x1B]
+            self.num_headers = cfg[0x1D] if cfg[0x1D] <= self.num_leds else 0
+            if self.num_leds == 0:
+                raise DeviceError("Aura controller reports no mainboard LEDs")
+            self._write(bytes([0xEC, 0x52, 0x53, 0x00, 0x01]))  # SetGen1
+            self.device = self._build(name, path)
+        except Exception:
             self.hid.close()
-            raise DeviceError("Aura controller did not return its config table")
-        cfg = table[4:64]
-        self.num_leds = cfg[0x1B]
-        self.num_headers = cfg[0x1D] if cfg[0x1D] <= self.num_leds else 0
-        if self.num_leds == 0:
-            self.hid.close()
-            raise DeviceError("Aura controller reports no mainboard LEDs")
-        self._write(bytes([0xEC, 0x52, 0x53, 0x00, 0x01]))  # SetGen1
-        self.device = self._build(name, path)
+            raise
 
     def _write(self, data: bytes):
         self.hid.write(data + bytes(65 - len(data)))
@@ -146,7 +148,7 @@ class AuraMainboard:
             self.set_colors(self.device.colors)
             return
         r, g, b = u32_to_rgb(mode.colors[0]) if mode.colors else (0, 0, 0)
-        n = self.num_leds
+        n = min(self.num_leds, 16)  # the packet has a 16-bit mask of LEDs
         mask = (1 << n) - 1
         pkt = bytearray([0xEC, 0x36, (mask >> 8) & 0xFF, mask & 0xFF, 0x01 if save else 0x00])
         pkt += bytes([r, g, b]) * n

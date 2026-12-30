@@ -25,7 +25,7 @@ import threading
 from typing import Dict, List, Optional, Set, Tuple
 
 from rgbdeck.hw.hidinfo import HidInfo, parse_collections
-from rgbdeck.models import DeviceError
+from rgbdeck.models import DeviceError, DeviceGone
 
 log = logging.getLogger("rgbdeck.hidapi")
 
@@ -42,6 +42,7 @@ except ImportError as e:
 # the hardware id (col03) and in the last field of the instance id (&0002), so both must go to find the interface.
 _COL_RE = re.compile(r"&col[0-9a-f]+(#[0-9a-f]+&[0-9a-f]+&[0-9a-f]+)&[0-9a-f]+#", re.I)
 _COL_ONLY_RE = re.compile(r"&col[0-9a-f]+", re.I)
+MAX_WAITING = 512  # input reports kept for a driver that does not read them; the oldest go first
 VENDOR_PAGE = 0xFF00  # usage pages >= this are vendor-defined: the collections the drivers talk to
 
 
@@ -146,7 +147,7 @@ class HidDevice:
             enumerate_hid()
             cols = _GROUPS.get(path)
         if not cols:
-            raise DeviceError(f"can't open {path}: device vanished")
+            raise DeviceGone(f"can't open {path}: device vanished")
         self._handles: List[Tuple[_Collection, object]] = []
         errors = []
         opened: Dict[str, object] = {}  # hidapi's Linux build lists one node per collection: open each node once
@@ -173,7 +174,8 @@ class HidDevice:
         for c, dev in self._handles:
             for rid in c.rids:
                 self._route.setdefault(rid, dev)
-        self._q: "queue.Queue[bytes]" = queue.Queue()
+        self._q: "queue.Queue[bytes]" = queue.Queue(maxsize=MAX_WAITING)
+        self.gone = False  # reading worked and then stopped for good: the device was unplugged
         self._stop = threading.Event()
         self._threads = [
             threading.Thread(target=self._reader, args=(dev,), name=f"rgbdeck-hid-{i}", daemon=True)
@@ -185,6 +187,7 @@ class HidDevice:
     # -------------------------------------------------------------- plumbing
     def _reader(self, dev):
         failures = 0
+        worked = False
         while not self._stop.is_set():
             try:
                 buf = dev.read(1024, 100)  # hidapi copies min(len, report size): never clip a 65-byte report
@@ -193,12 +196,25 @@ class HidDevice:
                     return
                 failures += 1
                 if failures >= 3:
-                    return  # a handle without read access (system keyboard / mouse collection on Windows)
+                    # one that never worked is a handle without read access (system keyboard / mouse collection)
+                    self.gone = self.gone or worked
+                    return
                 self._stop.wait(0.1)
                 continue
-            failures = 0
+            failures, worked = 0, True
             if buf:
-                self._q.put(bytes(buf))
+                self._keep(bytes(buf))
+
+    def _keep(self, report: bytes):
+        while True:
+            try:
+                self._q.put_nowait(report)
+                return
+            except queue.Full:
+                try:
+                    self._q.get_nowait()
+                except queue.Empty:
+                    pass
 
     def _target(self, report_id: int):
         dev = self._route.get(report_id)
@@ -219,6 +235,8 @@ class HidDevice:
                 self._route.setdefault(report_id, dev)
                 return r
             last = last or DeviceError("hidapi returned an error")
+        if self.gone or not self._handles:
+            raise DeviceGone(f"{what} to {self.path} failed: the device is gone")
         raise DeviceError(f"{what} to {self.path} failed: {last}")
 
     # -------------------------------------------------------------- HidDevice surface
@@ -226,7 +244,12 @@ class HidDevice:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=0.5)
-        for dev in {id(d): d for _c, d in self._handles}.values():
+        handles = {id(d): d for _c, d in self._handles}
+        for t in self._threads:
+            if t.is_alive():  # still inside a read: closing the handle under it would crash the program
+                log.warning("%s: a read does not return, leaving its handle open", self.path)
+                handles.clear()
+        for dev in handles.values():
             try:
                 dev.close()
             except Exception:
@@ -240,11 +263,13 @@ class HidDevice:
         try:
             buf = self._q.get(timeout=max(0.0, timeout))
         except queue.Empty:
+            if self.gone:
+                raise DeviceGone(f"read from {self.path} failed: the device is gone") from None
             return None
         return buf[:size]
 
     def drain(self):
-        while True:
+        for _ in range(MAX_WAITING):
             try:
                 self._q.get_nowait()
             except queue.Empty:

@@ -66,6 +66,8 @@ FEAT_KEYBOARD_LAYOUT = 0x4540
 FEAT_DEVICE_NAME = 0x0005
 ERR_BUSY = 0x08
 KEYS_PER_FRAME = 14
+BUSY_TRIES = 12  # a keyboard that says "busy" is alive: ask again, it takes milliseconds
+SILENT_TRIES = 3  # one that says nothing at all is not worth more than this per command
 
 KT_KEYBOARD = 0x0001  # keyIds are USB HID keyboard usages
 KT_INDICATOR = 0x0040  # logos / lock indicators / G-key clusters (device specific)
@@ -189,9 +191,9 @@ class LogitechKeyboard:
             dev_name = self._read_name() or name
             self._discover_effects()
             self._discover_keys()
-        except DeviceError:
+        except (DeviceError, IndexError) as e:
             self.hid.close()
-            raise
+            raise e if isinstance(e, DeviceError) else DeviceError(f"{name}: an answer that makes no sense") from e
         self.device = self._build_device(dev_name, path)
         try:
             self.device.colors = self.read_colors()
@@ -203,13 +205,17 @@ class LogitechKeyboard:
         report, size = (REPORT_LONG, 20) if len(data) <= 16 else (REPORT_VLONG, 64)
         pkt = bytes([report, DEV_IDX, feat_idx, (fn & 0xF0) | SWID]) + data
         pkt += bytes(size - len(pkt))
-        for _attempt in range(12):
+        self.hid.drain()  # a late answer to an earlier question must not be taken for the answer to this one
+        silent = 0
+        for _attempt in range(BUSY_TRIES):
             self.hid.write(pkt)
             deadline = time.monotonic() + timeout
             busy = False
             while time.monotonic() < deadline:
                 buf = self.hid.read(64, deadline - time.monotonic())
-                if not buf or buf[0] not in (REPORT_SHORT, REPORT_LONG, REPORT_VLONG) or buf[1] != DEV_IDX:
+                if not buf or len(buf) < 7 or buf[0] not in (REPORT_SHORT, REPORT_LONG, REPORT_VLONG):
+                    continue
+                if buf[1] != DEV_IDX:
                     continue
                 if buf[2] == 0xFF and buf[3] == feat_idx and buf[4] == ((fn & 0xF0) | SWID):
                     if buf[5] == ERR_BUSY:
@@ -220,6 +226,10 @@ class LogitechKeyboard:
                     return buf[4:]
             if busy:
                 time.sleep(0.03)
+                continue
+            silent += 1
+            if silent >= SILENT_TRIES:
+                break
         raise DeviceError("keyboard did not answer (is another program using it?)")
 
     def _get_feature_index(self, feature_id: int) -> int:

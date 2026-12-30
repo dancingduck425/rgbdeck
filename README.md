@@ -232,11 +232,9 @@ right-click a key to pick its color · `Ctrl+Q` quit.
 
 ## Tests
 
-`tests/` drives the real hardware offscreen (stop the GUI first):
-
 ```sh
-python3 tests/functional_test.py /tmp/out
-python3 tests/effect_test.py /tmp/out
+python3 tools/run_tests.py      # no hardware needed, about 15 seconds
+python3 tests/hardware_test.py  # drives your real devices on a copy of your settings (quit RGB Deck first)
 ```
 
 ## License

@@ -242,9 +242,14 @@ def download(
 
 # ----------------------------------------------------------------------------- applying
 def _run(cmd: List[str], cwd: Optional[Path] = None, timeout: float = 180.0) -> str:
-    flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {}  # no console window
+    # no console window; and nobody is there to type a password: fail at once instead of waiting for one
+    flags = {"creationflags": 0x08000000} if sys.platform == "win32" else {"start_new_session": True}
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND="ssh -oBatchMode=yes", LC_ALL="C.UTF-8")
+    text = {"encoding": "utf-8", "errors": "replace"}
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, **flags)
+        p = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, stdin=subprocess.DEVNULL, env=env, timeout=timeout, **text, **flags
+        )
     except (OSError, subprocess.SubprocessError) as e:
         raise UpdateError(f"{cmd[0]} could not be run ({e})") from e
     if p.returncode != 0:
@@ -263,6 +268,22 @@ def _apply_git(release: Release, root: Path, progress: Progress):
     if progress:
         progress("Pulling the new version", -1)
     _run(["git", "pull", "--ff-only", "--tags"], root)
+    found = _version_in(root / "rgbdeck")
+    if is_newer(release.version, found):
+        raise UpdateError(
+            f"'git pull' went through, but this branch still holds version {found or '(unknown)'}. "
+            "Switch to the main branch to get the release."
+        )
+
+
+def _version_in(package: Path) -> str:
+    """The version a package folder says it is ("" if it does not say)."""
+    try:
+        text = (package / "__init__.py").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    found = re.search(r'__version__\s*=\s*"([^"]+)"', text)
+    return found.group(1) if found else ""
 
 
 def _apply_source(release: Release, package: Path, progress: Progress):
@@ -285,13 +306,11 @@ def _apply_source(release: Release, package: Path, progress: Progress):
             except TypeError:  # Python older than 3.12 without the filter argument
                 for m in tar.getmembers():
                     target = (work / m.name).resolve()
-                    if not str(target).startswith(str(work.resolve())) or m.issym() or m.islnk() or m.isdev():
+                    if not target.is_relative_to(work.resolve()) or m.issym() or m.islnk() or m.isdev():
                         raise UpdateError("the source archive contains unsafe paths") from None
                 tar.extractall(work)  # noqa: S202 - members checked above
         new = work / top.pop() / package.name
-        text = (new / "__init__.py").read_text() if (new / "__init__.py").exists() else ""
-        found = re.search(r'__version__\s*=\s*"([^"]+)"', text)
-        if not found or parse_version(found.group(1)) != parse_version(release.version):
+        if not parse_version(release.version) or parse_version(_version_in(new)) != parse_version(release.version):
             raise UpdateError("the source archive does not contain the version it claims to be")
         if progress:
             progress("Installing", -1)

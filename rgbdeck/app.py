@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import random
+import re
 import socket
 import subprocess
 import sys
@@ -38,6 +39,7 @@ from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QBrush,
+    QCloseEvent,
     QColor,
     QDesktopServices,
     QConicalGradient,
@@ -55,6 +57,7 @@ from PySide6.QtGui import (
     QShortcut,
 )
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QButtonGroup,
     QCheckBox,
@@ -83,6 +86,8 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStyle,
+    QStyleOptionButton,
     QSystemTrayIcon,
     QToolButton,
     QVBoxLayout,
@@ -364,7 +369,7 @@ def set_autostart(kind: str, args: Optional[List[str]]):
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    exec_line = " ".join(_desktop_quote(a) for a in launch_command() + args)
+    exec_line = " ".join(_desktop_quote(a) for a in launch_command() + args).replace("%", "%%")  # % is a field code
     path.write_text(
         "[Desktop Entry]\nType=Application\n"
         + ("Name=RGB Deck (apply preset)\nNoDisplay=true\n" if kind == "apply" else "Name=RGB Deck\n")
@@ -431,6 +436,9 @@ QSlider::groove:horizontal {{ height: 6px; background: #2b2f3a; border-radius: 3
 QSlider::handle:horizontal {{ width: 16px; height: 16px; margin: -5px 0; border-radius: 8px; background: #ffffff; }}
 QSlider::sub-page:horizontal {{ background: {ACCENT}; border-radius: 3px; }}
 QSpinBox, QLineEdit {{ background: #262a35; border: 1px solid #30354200; border-radius: 7px; padding: 4px 6px; }}
+QSpinBox::up-button, QSpinBox::down-button {{ width: 18px; border: none; background: transparent; subcontrol-origin: border; }}
+QSpinBox::up-button {{ subcontrol-position: top right; }} QSpinBox::down-button {{ subcontrol-position: bottom right; }}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: #3a3f4f; }}
 QCheckBox::indicator {{ width: 36px; height: 20px; border-radius: 10px; background: #2b2f3a; }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; }}
 QCheckBox {{ spacing: 8px; }}
@@ -440,7 +448,8 @@ QMenu::item {{ padding: 6px 18px; border-radius: 6px; }} QMenu::item:selected {{
 QStatusBar {{ color: #9aa0b4; }}
 QScrollArea {{ border: none; background: transparent; }}
 QScrollBar:vertical {{ width: 8px; background: transparent; }} QScrollBar::handle:vertical {{ background: #2f3340; border-radius: 4px; min-height: 30px; }}
-QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+QScrollBar:horizontal {{ height: 8px; background: transparent; }} QScrollBar::handle:horizontal {{ background: #2f3340; border-radius: 4px; min-width: 30px; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QToolTip {{ background: #262a35; color: #e8e9ee; border: 1px solid #3a3f4f; padding: 4px; }}
 """
 
@@ -455,17 +464,141 @@ def u32_to_qcolor(v: int) -> QColor:
 
 
 def load_json(path: Path, default):
+    """The file's content, or `default`. A file that is there but damaged is set aside, not overwritten: it may
+    hold every preset the user has made."""
     try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return default
+    except (OSError, UnicodeDecodeError) as e:
+        log.error("could not read %s: %s", path, e)
+        text = ""
+    try:
+        data = json.loads(text)
+        if isinstance(data, type(default)):
+            return data
+        problem = f"holds a {type(data).__name__}"
+    except ValueError as e:
+        problem = str(e)
+    aside = path.with_name(f"{path.stem}.damaged-{time.strftime('%Y%m%d-%H%M%S')}{path.suffix}")
+    try:
+        os.replace(path, aside)
+        log.error("%s is damaged (%s); kept as %s", path, problem, aside.name)
+    except OSError:
+        log.exception("%s is damaged (%s)", path, problem)
+    return default
 
 
-def save_json(path: Path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
+def save_json(path: Path, data) -> bool:
+    """Write the file in one step, so that it is either the old one or the new one whatever happens meanwhile.
+    A full disk or a missing right is logged, never raised: it must not keep the window from working or closing."""
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    tmp.replace(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        log.exception("could not write %s", path)
+        return False
+
+
+def dimmed(colors: List[int], percent: float) -> List[int]:
+    if percent >= 99.9:
+        return list(colors)
+    f = max(0.0, percent) / 100.0
+    return [rgb_to_u32(*(int(x * f + 0.5) for x in u32_to_rgb(c))) for c in colors]
+
+
+def in_order(names) -> List[str]:
+    """Names as a person would sort them: "Game 2" comes before "Game 10"."""
+    return sorted(
+        names, key=lambda n: [(not p.isdigit(), int(p) if p.isdigit() else 0, p) for p in re.split(r"(\d+)", n.lower())]
+    )
+
+
+class Switch(QCheckBox):
+    """A check box drawn as a switch: the stylesheet paints the track, this adds the knob."""
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        opt = QStyleOptionButton()
+        self.initStyleOption(opt)
+        track = QRectF(self.style().subElementRect(QStyle.SE_CheckBoxIndicator, opt, self)).adjusted(3, 3, -3, -3)
+        d = track.height()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#666c7d" if not self.isEnabled() else "#ffffff" if self.isChecked() else "#9aa0b4"))
+        p.drawEllipse(QRectF(track.right() - d if self.isChecked() else track.left(), track.top(), d, d))
+
+
+class NumberBox(QSpinBox):
+    """A number field with visible arrows: once a stylesheet touches the field, Qt leaves them out."""
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        x, mid = self.width() - 9.0, self.height() / 2
+        for up, more in ((True, QAbstractSpinBox.StepUpEnabled), (False, QAbstractSpinBox.StepDownEnabled)):
+            usable = self.isEnabled() and self.stepEnabled() & more
+            p.setBrush(QColor("#9aa0b4" if usable else "#4a4f5e"))
+            k = -1 if up else 1
+            y = mid + k * self.height() / 4 - k * 2
+            p.drawPolygon([QPointF(x - 4, y), QPointF(x + 4, y), QPointF(x, y + k * 4.5)])
+
+
+class ShortLabel(QLabel):
+    """One line of text that ends in "…" where there is no room for all of it, instead of widening the window."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self.setToolTip(text)  # all of it
+
+    def setText(self, text: str):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self):
+        return QSize(60, super().minimumSizeHint().height())
+
+    def paintEvent(self, _e):
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.contentsRect().width())
+        p = QPainter(self)
+        self.style().drawItemText(
+            p, self.contentsRect(), int(Qt.AlignLeft | Qt.AlignVCenter), self.palette(), True, text, QPalette.WindowText
+        )
+
+
+def in_a_row(lay: QHBoxLayout, height: int) -> QScrollArea:
+    """However many items the row gets, the window does not have to grow with them: it scrolls sideways."""
+    box = QWidget()
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+    box.setLayout(lay)
+    area = QScrollArea()
+    area.setFrameShape(QFrame.NoFrame)
+    area.setWidget(box)
+    area.setWidgetResizable(True)
+    area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    area.setFixedHeight(height + 10)
+    area.viewport().setAutoFillBackground(False)
+    box.setAutoFillBackground(False)
+    return area
+
+
+def run_dialog(dlg: QDialog) -> int:
+    """exec() a dialog and let go of it afterwards: parented to the window, it would otherwise stay (with its
+    timers) for as long as the program runs."""
+    try:
+        return dlg.exec()
+    finally:
+        dlg.deleteLater()
 
 
 def card(title: str = "") -> (QFrame, QVBoxLayout):
@@ -625,6 +758,7 @@ class ColorPanel(QWidget):
         self.hex = QLineEdit()
         self.hex.setMaxLength(7)
         self.hex.setAlignment(Qt.AlignCenter)
+        self.hex.returnPressed.connect(lambda: self._from_hex(True))
         self.hex.editingFinished.connect(self._from_hex)
         side.addWidget(self.hex)
         self.save_btn = QPushButton("＋ Save to palette")
@@ -659,13 +793,13 @@ class ColorPanel(QWidget):
             lbl.setFixedWidth(14)
             sl = QSlider(Qt.Horizontal)
             sl.setRange(0, mx)
-            sp = QSpinBox()
+            sp = NumberBox()
             sp.setRange(0, mx)
             sp.setFixedWidth(56)
             sp.setButtonSymbols(QSpinBox.NoButtons)
             sl.valueChanged.connect(lambda v, n=name: self._from_slider(n, v, True))
             sl.sliderReleased.connect(lambda n=name: self._from_slider(n, self.sliders[n].value(), False))
-            sp.editingFinished.connect(lambda n=name: self._from_slider(n, self.spins[n].value(), False))
+            sp.editingFinished.connect(lambda n=name: self._from_spin(n))
             grid.addWidget(lbl, i, 0)
             grid.addWidget(sl, i, 1)
             grid.addWidget(sp, i, 2)
@@ -752,9 +886,17 @@ class ColorPanel(QWidget):
         self._sync_widgets()
         self.colorChanged.emit(self.color(), live)
 
-    def _from_hex(self):
+    def _from_spin(self, name: str):
+        """Leaving a field counts as finishing it too: without a change it must not recolor anything."""
+        v = self.spins[name].value()
+        if v != self.sliders[name].value():
+            self._from_slider(name, v, False)
+
+    def _from_hex(self, entered: bool = False):
         t = self.hex.text().strip()
         c = QColor(t if t.startswith("#") else "#" + t)
+        if c.isValid() and c.rgb() == self._color.rgb() and not entered:
+            return  # only the keyboard focus has moved on
         if c.isValid():
             self._color = c
             self._sync_widgets()
@@ -812,7 +954,7 @@ class LedCanvas(QWidget):
         self._press_pos = None
         self._press_mods = Qt.NoModifier
         self._hover: Optional[int] = None
-        self.setMinimumHeight(260)
+        self.setMinimumHeight(180)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
 
@@ -1379,7 +1521,7 @@ class EffectsPanel(QWidget):
         self.dir_group = QButtonGroup(self)
         g.addWidget(self.dir_lbl, 2, 0)
         g.addWidget(self.dir_box, 2, 1, 1, 2)
-        self.random = QCheckBox("Random colors")
+        self.random = Switch("Random colors")
         self.random.toggled.connect(lambda _b: self._param_changed())
         g.addWidget(self.random, 3, 0, 1, 3)
         self.colors_lbl = QLabel("Effect colors · click = use active color · right-click = pick it")
@@ -1727,14 +1869,14 @@ class LightsDialog(QDialog):
         intro.setWordWrap(True)
         intro.setObjectName("hint")
         lay.addWidget(intro)
-        self.enable = QCheckBox("Look for Govee lights")
+        self.enable = Switch("Look for Govee lights")
         self.enable.setChecked(govee_lan.get_settings()["enabled"])
         self.enable.setToolTip(
             "Windows asks once whether RGB Deck may use your network: allow it for private networks."
         )
         self.enable.toggled.connect(self._toggle)
         lay.addWidget(self.enable)
-        self.bluetooth = QCheckBox("Use Bluetooth for lights that can't be reached over the network")
+        self.bluetooth = Switch("Use Bluetooth for lights that can't be reached over the network")
         self.bluetooth.setChecked(govee_lan.get_settings()["bluetooth"])
         self.bluetooth.setToolTip(
             "A light takes one Bluetooth connection at a time: while RGB Deck holds it, the Govee app on a phone\n"
@@ -1939,12 +2081,19 @@ class LightsDialog(QDialog):
         self.result.setText(f"Checking {ip}…")
 
         def work():
-            verdict, sku = govee_lan.diagnose(ip)
-            if verdict not in ("found", "invalid", "unreachable"):
-                name = wled.add(ip)  # not a Govee light answering: perhaps a WLED controller
-                if name:
-                    verdict, sku = "wled", name
-            self.checked.emit(ip, verdict, sku)
+            try:
+                verdict, sku = govee_lan.diagnose(ip)
+                if verdict not in ("found", "invalid", "unreachable"):
+                    name = wled.add(ip)  # not a Govee light answering: perhaps a WLED controller
+                    if name:
+                        verdict, sku = "wled", name
+            except Exception:  # noqa: BLE001 - the button must come back whatever happens
+                log.exception("checking %s failed", ip)
+                verdict, sku = "unreachable", ""
+            try:
+                self.checked.emit(ip, verdict, sku)
+            except RuntimeError:
+                pass  # the panel was closed meanwhile
 
         threading.Thread(target=work, name="rgbdeck-govee-check", daemon=True).start()
 
@@ -2025,10 +2174,10 @@ class AnimateDialog(QDialog):
         self.speed = QSlider(Qt.Horizontal)
         self.speed.setRange(1, 100)
         self.speed.setValue(w._anim_speed)
-        self.speed.valueChanged.connect(lambda v: self.w._set_animation(self.w._anim_kind, v))
+        self.speed.valueChanged.connect(self._speed_changed)
         row.addWidget(self.speed, 1)
         lay.addLayout(row)
-        self.own = QCheckBox("Use my own colors instead of the rainbow (wave, color cycle, aurora)")
+        self.own = Switch("Use my own colors instead of the rainbow (wave, color cycle, aurora)")
         self.own.setChecked(bool(w._anim_palette))
         self.own.toggled.connect(self._palette_changed)
         lay.addWidget(self.own)
@@ -2041,7 +2190,7 @@ class AnimateDialog(QDialog):
         self.dev_roles: Dict[str, QComboBox] = {}
         offered = sensors.offered()
         form = QFormLayout()
-        for d in w.client.devices:
+        for d in w._shown:
             if not d.led_names or w._per_led_mode(d) is None:
                 continue
             c = QComboBox()
@@ -2066,6 +2215,11 @@ class AnimateDialog(QDialog):
         bb = QDialogButtonBox(QDialogButtonBox.Close)
         bb.rejected.connect(self.accept)
         lay.addWidget(bb)
+
+    def _speed_changed(self, v: int):
+        self.w._anim_speed = v  # the next frame has it
+        self.w.settings["animation"] = self.w._animation_dict()
+        self.w._save_settings_soon()
 
     def _build_palette(self):
         while self.palette_row.count():
@@ -2114,19 +2268,17 @@ class AnimateDialog(QDialog):
         w._anim_skip = {n for n, r in roles.items() if r == "skip"}
         w._anim_status = {n: r for n, r in roles.items() if r in sensors.SOURCES}
         w._anim_last.clear()
-        for d in w.client.devices:  # a device that just left gets its own colors back
+        for d in w._shown:  # a device that just left gets its own colors back
             idle = roles.get(d.name) == "skip" or (roles.get(d.name) == "play" and not w._anim_kind)
-            if idle and d.index in w._anim_touched:
-                w._anim_touched.discard(d.index)
-                try:
-                    w.director.send(d, w._shown_base(d))
-                except DeviceError:
-                    pass
+            if idle and d.key in w._anim_touched:
+                w._end_animation_on(d)
+            elif w._anim_kind and roles.get(d.name) == "play":
+                w._join_animation([d])
         w._set_animation(w._anim_kind)  # starts / stops the timer and the sensor reader as needed
 
     def _store(self):
         self.w.settings["animation"] = self.w._animation_dict()
-        save_json(SETTINGS_FILE, self.w.settings)
+        self.w._save_settings()
 
 
 class UpdateDialog(QDialog):
@@ -2288,7 +2440,7 @@ class AutomationsDialog(QDialog):
         self.rules: List[dict] = [dict(r) for r in cfg.get("schedule") or [] if automation.parse_rule(r)]
         self.profiles: List[dict] = [dict(r) for r in cfg.get("profiles") or [] if r.get("app") and r.get("preset")]
         notify = dict(cfg.get("notify") or {})
-        presets = sorted(w.presets)
+        presets = in_order(w.presets)
         lay = QVBoxLayout(self)
         tabs = QTabWidget()
         lay.addWidget(tabs)
@@ -2296,7 +2448,7 @@ class AutomationsDialog(QDialog):
         # --- away + schedule
         page = QWidget()
         v = QVBoxLayout(page)
-        self.away = QCheckBox("Lights off while the screen is locked or the PC sleeps")
+        self.away = Switch("Lights off while the screen is locked or the PC sleeps")
         self.away.setChecked(cfg.get("away", False))
         v.addWidget(self.away)
         v.addWidget(QLabel("At a time of day"))
@@ -2311,7 +2463,7 @@ class AutomationsDialog(QDialog):
         for key, label in self.DO:
             self.do.addItem(label, key)
         row.addWidget(self.do, 1)
-        self.percent = QSpinBox()
+        self.percent = NumberBox()
         self.percent.setRange(5, 100)
         self.percent.setValue(30)
         self.percent.setSuffix(" %")
@@ -2339,7 +2491,7 @@ class AutomationsDialog(QDialog):
         # --- notifications
         page = QWidget()
         v = QVBoxLayout(page)
-        self.notify_on = QCheckBox("Flash the lights when a desktop notification arrives")
+        self.notify_on = Switch("Flash the lights when a desktop notification arrives")
         self.notify_on.setChecked(bool(notify.get("on")))
         v.addWidget(self.notify_on)
         row = QHBoxLayout()
@@ -2509,31 +2661,29 @@ class SettingsDialog(QDialog):
         self.settings = settings
         form = QFormLayout(self)
         form.setSpacing(10)
-        self.sync = QCheckBox("Colors apply to all devices by default")
+        self.sync = Switch("Colors apply to all devices by default")
         self.sync.setChecked(settings.get("sync", True))
         form.addRow("Sync", self.sync)
-        self.tray_start = QCheckBox("Start RGB Deck minimized in the tray when I log in")
+        self.tray_start = Switch("Start RGB Deck minimized in the tray when I log in")
         self.tray_start.setChecked(autostart_enabled("tray"))
         form.addRow("Login", self.tray_start)
-        self.keep = QCheckBox("Keep my look when I close RGB Deck")
+        self.keep = Switch("Keep my look when I close RGB Deck")
         self.keep.setChecked(settings.get("keep_on_close", True))
         self.keep.setToolTip(
             "On close, store the current colors / effect in each device's own memory so they survive a reboot.\n"
             "Multi-color key layouts can't be stored in the keyboard; those are re-applied at login instead."
         )
         form.addRow("Closing", self.keep)
-        self.fps = QSpinBox()
+        self.fps = NumberBox()
         self.fps.setRange(10, 40)
         self.fps.setValue(int(settings.get("fx_fps", 24)))
         self.fps.setToolTip("Frames per second for typing effects. Most keyboards manage 20–30.")
         form.addRow("Effect speed (fps)", self.fps)
-        self.follow = QCheckBox("Room lights pulse along with typing effects")
+        self.follow = Switch("Room lights pulse along with typing effects")
         self.follow.setChecked(settings.get("fx_follow", True))
         self.follow.setToolTip("While a typing effect runs on the keyboard, network lights flash with every key press.")
         form.addRow("", self.follow)
-        self.hotkeys = QCheckBox(
-            "Global shortcuts: Ctrl+Alt+F9 lights off/on, F10 next preset, F11 dimmer, F12 brighter"
-        )
+        self.hotkeys = Switch("Global shortcuts: Ctrl+Alt+F9 lights off/on, F10 next preset, F11 dimmer, F12 brighter")
         self.hotkeys.setChecked(settings.get("hotkeys", False))
         if IS_WINDOWS:
             form.addRow("Shortcuts", self.hotkeys)
@@ -2545,7 +2695,7 @@ class SettingsDialog(QDialog):
             sc.setWordWrap(True)
             sc.setObjectName("hint")
             form.addRow("Shortcuts", sc)
-        self.updates = QCheckBox("Tell me when a new version is out (asks GitHub at start and once a day)")
+        self.updates = Switch("Tell me when a new version is out (asks GitHub at start and once a day)")
         self.updates.setChecked((settings.get("updates") or {}).get("auto", True))
         self.updates.setToolTip(
             "One request to this project's GitHub page; nothing about you is sent, and nothing is installed\n"
@@ -2554,7 +2704,7 @@ class SettingsDialog(QDialog):
         form.addRow("Updates", self.updates)
         rc = dict(settings.get("remote") or {})
         self._remote_token = rc.get("token") or remote.new_token()
-        self.remote_on = QCheckBox("Phone page: control the lights from a phone on your home network")
+        self.remote_on = Switch("Phone page: control the lights from a phone on your home network")
         self.remote_on.setChecked(bool(rc.get("on")))
         self.remote_on.setToolTip(
             "Serves a small page on port 8765 to devices on your home network only. Whoever has the link can\n"
@@ -2574,7 +2724,7 @@ class SettingsDialog(QDialog):
         self._show_remote_link()
         net = govee_lan.get_settings()
         self.network_changed = False
-        self.govee = QCheckBox("Find Govee lights on my network")
+        self.govee = Switch("Find Govee lights on my network")
         self.govee.setChecked(net["enabled"])
         self.govee.setToolTip(
             "Works with Govee Wi-Fi lights once 'LAN Control' is switched on for them in the Govee Home app\n"
@@ -2617,25 +2767,28 @@ class SettingsDialog(QDialog):
         self._remote_token = remote.new_token()
         self._show_remote_link()
 
-    def apply(self) -> dict:
-        self.settings["remote"] = {
-            "on": self.remote_on.isChecked(),
-            "token": self._remote_token,
-            "port": remote.DEFAULT_PORT,
+    def apply(self, current: dict) -> dict:
+        """What this dialog decides, and nothing else: other settings may have changed while it was open."""
+        out = {
+            "remote": {
+                "on": self.remote_on.isChecked(),
+                "token": self._remote_token,
+                "port": remote.DEFAULT_PORT,
+            },
+            "updates": {**(current.get("updates") or {}), "auto": self.updates.isChecked()},
+            "sync": self.sync.isChecked(),
+            "fx_fps": self.fps.value(),
+            "keep_on_close": self.keep.isChecked(),
+            "fx_follow": self.follow.isChecked(),
+            "hotkeys": self.hotkeys.isChecked(),
         }
-        self.settings["updates"] = {**(self.settings.get("updates") or {}), "auto": self.updates.isChecked()}
-        self.settings["sync"] = self.sync.isChecked()
-        self.settings["fx_fps"] = self.fps.value()
-        self.settings["keep_on_close"] = self.keep.isChecked()
-        self.settings["fx_follow"] = self.follow.isChecked()
-        self.settings["hotkeys"] = self.hotkeys.isChecked()
         ips = [x for x in self.govee_ips.text().replace(";", ",").replace(" ", ",").split(",") if x]
         self.network_changed = govee_lan.set_settings(self.govee.isChecked(), ips)
         try:
             set_autostart("tray", ["--tray"] if self.tray_start.isChecked() else None)
         except OSError as e:
             log.error("could not update the login entry: %s", e)
-        return self.settings
+        return out
 
 
 # =============================================================================
@@ -2648,7 +2801,7 @@ class _DirectorHost:
         self.w = w
 
     def presets(self) -> List[str]:
-        return sorted(self.w.presets)
+        return in_order(self.w.presets)
 
     def current_preset(self) -> Optional[str]:
         return self.w._last_preset
@@ -2666,7 +2819,7 @@ class _DirectorHost:
         w = self.w
         if w._anim_kind:
             w._set_animation(None)
-        for d in w.client.devices:
+        for d in w._shown:
             w._apply_color_to_device(d, QColor(*rgb))
 
     def all_off(self):
@@ -2674,6 +2827,9 @@ class _DirectorHost:
 
     def shown_base(self, dev: Device) -> List[int]:
         return self.w._shown_base(dev)
+
+    def light_up(self, dev: Device):
+        self.w.base_colors[dev.index] = [0xFFFFFF] * len(dev.colors)
 
 
 class _RemoteBridge(QObject):
@@ -2721,6 +2877,10 @@ class _AutomationHost:
     def flash(self, rgb):
         self.w.director.flash(rgb)
 
+    def settle(self, seconds: float):
+        self.w._flush()
+        self.w.client.wait_idle(seconds)
+
 
 class MainWindow(QMainWindow):
     scanFinished = Signal()
@@ -2728,26 +2888,38 @@ class MainWindow(QMainWindow):
     presenceChecked = Signal(bool)
     hotkeyPressed = Signal(str)
     updateChecked = Signal(object, str, bool)  # release (or None), error text, asked for by hand
-    batteryRead = Signal(str, object)
+    batteryRead = Signal(object, object)
 
     def __init__(self, client: LocalBackend):
         super().__init__()
         self.client = client
         self._scanning = False
         self._scan_error = ""
-        self._scan_resume_fx = None
+        # The devices on screen. The window works with these and not with client.devices, which changes under its
+        # hands while a scan runs; tables below by index belong to them. What must outlast a device being looked
+        # for again (or unplugged for a while) is kept by Device.key.
+        self._shown: List[Device] = []
+        self._looks: Dict[tuple, tuple] = {}  # devices that are away: key -> (base colors, dimming)
+        self._selected: Optional[tuple] = None  # key of the device the user is working on
+        self._off: Set[tuple] = set()  # switched off by "All off" (a sensor display must not relight them)
         self._scan_shown: Optional[List[Device]] = None  # devices of the running scan that are on screen already
-        self._scan_again = False  # somebody asked for a scan while one was running
+        self._first_scan = True  # until the first scan has come to its end
+        self._scan_again: Optional[tuple] = None  # somebody asked for a scan while one was running
         self._scan_retries = 0
-        self._apply_after_scan: Optional[str] = None  # preset asked for while a scan was running
+        self._apply_after_scan: Optional[tuple] = None  # preset asked for before every device was found
+        self._clock = (time.time(), time.monotonic())  # to notice that the PC was asleep
         self._presence_asking = False
         self.previous_run_note = ""  # set by main(): what went wrong last time, if anything
         self.scanFinished.connect(self._scan_done)
         self.scanProgress.connect(self._scan_partial)
         self.presenceChecked.connect(self._presence_arrived)
         self.setWindowTitle(APP_NAME)
-        self.resize(1440, 860)
+        screen = self.screen().availableGeometry() if self.screen() else QRect(0, 0, 1440, 860)
+        self.resize(min(1440, screen.width()), min(860, screen.height() - 40))
         self.settings = load_json(SETTINGS_FILE, {})
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._save_settings)
         self.presets: Dict[str, dict] = load_json(PRESETS_FILE, {})
         self.dev: Optional[Device] = None
         self.base_colors: Dict[int, List[int]] = {}
@@ -2778,17 +2950,17 @@ class MainWindow(QMainWindow):
         self._anim_skip: Set[str] = set()  # names of devices that sit animations out
         self._anim_status: Dict[str, str] = {}  # device name -> sensor it shows instead (cpu | gpu | load)
         self._anim_last: Dict[int, List[int]] = {}  # last frame per device: identical frames are not re-sent
-        self._anim_parked: Dict[int, int] = {}  # device index -> onboard effect it showed before an animation
-        self._battery_cache: Dict[str, tuple] = {}  # device name -> (when asked, (percent, on cable) or None)
-        self._battery_asking: Set[str] = set()
+        self._anim_parked: Dict[tuple, str] = {}  # device key -> onboard effect it showed before an animation
+        self._battery_cache: Dict[tuple, tuple] = {}  # device key -> (when asked, (percent, on cable) or None)
+        self._battery_asking: Set[tuple] = set()
         self.batteryRead.connect(self._battery_arrived)
-        self._battery_warned: Dict[str, float] = {}
+        self._battery_warned: Dict[tuple, float] = {}
         self._battery_timer = QTimer(self)
         self._battery_timer.timeout.connect(self._battery_check)
         self._battery_timer.start(5 * 60 * 1000)
         self._anim_t0 = time.monotonic()
         self._anim_pos: Dict[int, tuple] = {}  # device index -> normalised LED positions
-        self._anim_touched: Set[int] = set()
+        self._anim_touched: Set[tuple] = set()  # keys of devices an animation has painted on
         self._anim_resume = True  # start the remembered animation after the first scan
         self._anim_timer = QTimer(self)
         self._anim_timer.timeout.connect(self._anim_tick)
@@ -2835,7 +3007,7 @@ class MainWindow(QMainWindow):
         top.setSpacing(8)
         self.tabs_lay = QHBoxLayout()
         self.tabs_lay.setSpacing(8)
-        top.addLayout(self.tabs_lay)
+        top.addWidget(in_a_row(self.tabs_lay, 64), 1)
         self.lights_btn = QPushButton("💡  Lights")
         self.lights_btn.setToolTip(
             "Govee lights and WLED strips: what is connected, how to connect one, add by address"
@@ -2872,8 +3044,7 @@ class MainWindow(QMainWindow):
         self.anim_menu.setToolTipsVisible(True)
         self.anim_btn.setMenu(self.anim_menu)
         top.addWidget(self.anim_btn)
-        top.addStretch(1)
-        self.sync_chk = QCheckBox("Sync all devices")
+        self.sync_chk = Switch("Sync all devices")
         self.sync_chk.setToolTip("When on, colors you apply go to every device (keyboard, mouse, …) at once")
         self.sync_chk.toggled.connect(self._sync_toggled)
         top.addWidget(self.sync_chk)
@@ -2894,9 +3065,13 @@ class MainWindow(QMainWindow):
 
         cv_card, cv_lay = card()
         head = QHBoxLayout()
-        self.dev_title = QLabel("")
+        self.dev_title = ShortLabel("")
         self.dev_title.setObjectName("devTitle")
         head.addWidget(self.dev_title)
+        self.dev_battery = QLabel("")
+        self.dev_battery.setStyleSheet("color:#9aa0b4;")
+        self.dev_battery.setVisible(False)
+        head.addWidget(self.dev_battery)
         self.exp_badge = QLabel("EXPERIMENTAL")
         self.exp_badge.setToolTip(
             "This driver was ported from protocol sources and has not been confirmed on real "
@@ -2907,7 +3082,7 @@ class MainWindow(QMainWindow):
             "padding:3px 8px;font-size:10px;font-weight:700;letter-spacing:1px;}"
         )
         self.exp_badge.setVisible(False)
-        head.addWidget(self.exp_badge)
+        head.addWidget(self.exp_badge, 0, Qt.AlignVCenter)
         head.addStretch(1)
         self.seg_buttons: Dict[str, QToolButton] = {}
         seg = QHBoxLayout()
@@ -2954,9 +3129,12 @@ class MainWindow(QMainWindow):
         self.canvas.colorPicked.connect(lambda c: self.color_panel.setColor(c))
         self.canvas.selectionChanged.connect(self._selection_changed)
         cv_lay.addWidget(self.canvas, 1)
-        self.hint = QLabel("")
+        # what to do next, and the dimmer: not in the row of buttons below, which is what sets the least width
+        below = QHBoxLayout()
+        below.setSpacing(6)
+        self.hint = ShortLabel("")
         self.hint.setObjectName("hint")
-        cv_lay.addWidget(self.hint)
+        below.addWidget(self.hint, 1)
 
         # action bar
         act = QHBoxLayout()
@@ -2994,19 +3172,19 @@ class MainWindow(QMainWindow):
         b = QPushButton("Black")
         b.clicked.connect(self._fill_black)
         act.addWidget(b)
-        act.addStretch(1)
-        act.addWidget(QLabel("Dim"))
+        below.addWidget(QLabel("Dim"))
         self.dim_slider = QSlider(Qt.Horizontal)
         self.dim_slider.setRange(5, 100)
         self.dim_slider.setValue(100)
         self.dim_slider.setFixedWidth(130)
         self.dim_slider.setToolTip("Dims every key without losing your colors")
         self.dim_slider.valueChanged.connect(self._dim_changed)
-        act.addWidget(self.dim_slider)
+        below.addWidget(self.dim_slider)
         self.dim_val = QLabel("100%")
         self.dim_val.setFixedWidth(38)
-        act.addWidget(self.dim_val)
-        cv_lay.addLayout(act)
+        below.addWidget(self.dim_val)
+        cv_lay.addLayout(below)
+        cv_lay.addWidget(in_a_row(act, 34))
         left.addWidget(cv_card, 1)
 
         # presets
@@ -3015,13 +3193,12 @@ class MainWindow(QMainWindow):
         prow.setSpacing(8)
         self.presets_lay = QHBoxLayout()
         self.presets_lay.setSpacing(8)
-        prow.addLayout(self.presets_lay)
-        prow.addStretch(1)
+        prow.addWidget(in_a_row(self.presets_lay, 58), 1)
         b = QPushButton("＋ Save current look")
         b.clicked.connect(self._save_preset)
         prow.addWidget(b, 0, Qt.AlignTop)
         pr_lay.addLayout(prow)
-        self.preset_hint = QLabel(
+        self.preset_hint = ShortLabel(
             "A preset remembers every device's effect and colors. ★ = applied automatically when you log in."
         )
         self.preset_hint.setObjectName("hint")
@@ -3072,7 +3249,7 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         m = self.menuBar().addMenu("&File")
         a = QAction("Rescan devices", self)
-        a.triggered.connect(self._rescan)
+        a.triggered.connect(lambda: self.start_scan())
         m.addAction(a)
         a = QAction("Network lights…", self)
         a.triggered.connect(self._open_lights)
@@ -3086,7 +3263,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         a = QAction("Quit", self)
         a.setShortcut(QKeySequence.Quit)
-        a.triggered.connect(self.close)
+        a.triggered.connect(self._quit)  # not close(): that keeps a running effect going in the tray
         m.addAction(a)
         h = self.menuBar().addMenu("&Help")
         a = QAction("How to use", self)
@@ -3111,62 +3288,112 @@ class MainWindow(QMainWindow):
         h.addAction(a)
 
     # ------------------------------------------------------------ devices
-    def _populate_devices(self):
-        sizes = self.settings.get("zone_sizes", {})
-        for d in self.client.devices:
-            for z in d.zones:
+    def _save_settings(self):
+        self._save_timer.stop()
+        save_json(SETTINGS_FILE, self.settings)
+
+    def _save_settings_soon(self):
+        """For things that change many times a second while a slider is dragged."""
+        self._save_timer.start(700)
+
+    def _dev_at(self, index: int) -> Optional[Device]:
+        return next((d for d in self._shown if d.index == index), None)
+
+    def _restore_zone_sizes(self, devices: List[Device]):
+        """LED counts the user has set (strips, fan hubs). Comes before _adopt_looks(), which goes by them."""
+        sizes = self.settings.get("zone_sizes") or {}
+        for d in devices:
+            for z in list(d.zones):
                 want = sizes.get(f"{d.name}|{z.index}")
                 if want is not None and z.leds_min != z.leds_max and want != z.leds_count:
                     try:
                         self.client.resize_zone(d, z.index, int(want))
-                    except DeviceError:
-                        pass
+                    except (DeviceError, ValueError) as e:
+                        log.warning("%s: could not set the LED count of %s: %s", d.name, z.name, e)
+
+    def _send_looks_again(self, devices: List[Device]):
+        """Devices that lost what was on them (unplugged and back, handed back their lights during a scan) and
+        those that were changed while they were away."""
+        for d in devices:
+            if not self.client.needs_look(d):
+                continue
+            mode = d.current_mode
+            self.client.update_mode(d, mode)
+            if mode.color_mode == MODE_COLORS_PER_LED:
+                if d.key in self._off:
+                    self.director.send(d, [0] * len(d.colors))
+                else:
+                    self._queue_leds(d)
+
+    def _populate_devices(self):
         for t in self.tabs:
             self.tabs_lay.removeWidget(t)
             t.hide()
             t.deleteLater()
         self.tabs = []
-        keep = self.dev.index if self.dev else None
-        for d in self.client.devices:
+        for d in self._shown:
             self.base_colors.setdefault(d.index, list(d.colors))
             self.dim.setdefault(d.index, 100)
             t = DeviceTab(d)
             t.clicked.connect(lambda _c=False, idx=d.index: self._select_device(idx))
             self.tabs_lay.addWidget(t)
             self.tabs.append(t)
-        if self.client.devices:
-            if keep is None or keep >= len(self.client.devices):
-                kb = [d.index for d in self.client.devices if d.type_name == "Keyboard"]
-                keep = kb[0] if kb else 0
-            self._select_device(keep)
+        if self._shown:
+            wanted = self._selected
+            d = (
+                next((d for d in self._shown if d.key == wanted), None)
+                or next((d for d in self._shown if wanted and d.name == wanted[0]), None)
+                or next((d for d in self._shown if d.type_name == "Keyboard"), self._shown[0])
+            )
+            self._select_device(d.index)
+            self._selected = wanted or d.key  # one that is only being looked for gets its place back
         else:
             self.dev = None
             self.dev_title.setText("No devices")
+            self.dev_battery.setVisible(False)
+            self.exp_badge.setVisible(False)
             self.canvas.set_device([], [], "", [])
             self.effects.set_device(None)
-        msg = f"{len(self.client.devices)} device(s) connected directly"
+        self._show_device_count()
+
+    def _show_device_count(self):
+        msg = f"{len(self._shown)} device(s) connected directly"
         if self.client.last_error:
             msg += f" · {self.client.last_error}"
         self.statusBar().showMessage(msg)
 
-    def _select_device(self, idx: int):
-        self.dev = self.client.devices[idx]
-        for t in self.tabs:
-            t.setChecked(t.dev.index == idx)
+    def _show_title(self):
         d = self.dev
-        title = f"{ICONS.get(d.type_name, '●')}  {d.name}"
+        if d is None:
+            return
+        self.dev_title.setText(f"{ICONS.get(d.type_name, '●')}  {d.name}")
         info = self._battery_info(d)
-        if info:
-            if True:
-                pct, wired = info
-                title += (
-                    f"  <span style='color:#9aa0b4;font-size:13px;font-weight:normal'>🔋 {pct}%"
-                    f"{' · on cable' if wired else ''}</span>"
-                )
-        self.dev_title.setText(title)
+        self.dev_battery.setText(f"🔋 {info[0]}%{' · on cable' if info[1] else ''}" if info else "")
+        self.dev_battery.setVisible(bool(info))
+
+    def _refresh_device(self):
+        """Something about the device on screen has changed: show it, keeping the selected keys."""
+        if self.dev is not None:
+            self._select_device(self.dev.index)
+
+    def _select_device(self, idx: int):
+        d = self._dev_at(idx)
+        if d is None:
+            return
+        same, self.dev = d is self.dev, d
+        self._selected = d.key
+        for t in self.tabs:
+            t.setChecked(t.dev is d)
+        self._show_title()
         self.exp_badge.setVisible(bool(getattr(d, "experimental", False)))
+        per_led = d.current_mode.color_mode == MODE_COLORS_PER_LED
+        colors = self._shown_base(d) if per_led else d.colors
         geoms = build_geometry(d)
-        self.canvas.set_device(geoms, d.colors, d.type_name, device_colors_preview(d))
+        if same and len(geoms) == len(self.canvas.geoms):
+            self.canvas.set_colors(colors)
+            self.canvas.set_fallback(device_colors_preview(d))
+        else:
+            self.canvas.set_device(geoms, colors, d.type_name, device_colors_preview(d))
         self._build_zone_row(d)
         has_keys = bool(geoms)
         for k in ("paint", "select"):
@@ -3200,7 +3427,7 @@ class MainWindow(QMainWindow):
         self.zone_row.setVisible(bool(resizable))
         for z in resizable:
             lbl = QLabel(z.name)
-            sp = QSpinBox()
+            sp = NumberBox()
             sp.setRange(z.leds_min, z.leds_max)
             sp.setValue(z.leds_count)
             sp.setToolTip(f"How many LEDs are connected to {z.name} ({z.leds_min}–{z.leds_max})")
@@ -3211,15 +3438,27 @@ class MainWindow(QMainWindow):
         lay.addStretch(1)
 
     def _resize_zone(self, zone_index: int, count: int):
-        if not self.dev:
-            return
+        d = self.dev
+        zone = next((z for z in d.zones if z.index == zone_index), None) if d else None
+        if zone is None or zone.leds_count == count:
+            return  # leaving the field counts as finishing it, changed or not
         try:
-            if self.client.resize_zone(self.dev, zone_index, count):
-                self.settings.setdefault("zone_sizes", {})[f"{self.dev.name}|{zone_index}"] = count
-                save_json(SETTINGS_FILE, self.settings)
-                self._rescan()
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Device error: {e}")
+            if not self.client.resize_zone(d, zone_index, count):
+                return
+        except (DeviceError, ValueError) as e:
+            self.statusBar().showMessage(f"{d.name}: {e}")
+            return
+        self.settings.setdefault("zone_sizes", {})[f"{d.name}|{zone_index}"] = count
+        self._save_settings()
+        # the driver has rebuilt its LED list: carry the colors over and draw it anew
+        self.base_colors[d.index] = list(d.colors)
+        for table in (self._anim_pos, self._anim_last, self._follow_last):
+            table.pop(d.index, None)
+        self.director.forget(d.index)
+        self.dev = None
+        self._select_device(d.index)
+        if d.current_mode.color_mode == MODE_COLORS_PER_LED:
+            self._queue_leds(d)
 
     def _refresh_tabs(self):
         for t in self.tabs:
@@ -3251,8 +3490,9 @@ class MainWindow(QMainWindow):
         self.hint.setText(txt)
 
     def _sync_toggled(self, on: bool):
-        self.settings["sync"] = on
-        save_json(SETTINGS_FILE, self.settings)
+        if self.settings.get("sync") != on:
+            self.settings["sync"] = on
+            self._save_settings()
         self._selection_changed()
 
     # --------------------------------------------------------- per-LED
@@ -3261,26 +3501,32 @@ class MainWindow(QMainWindow):
         pref = [m for m in c if m.name.lower() == "direct"]
         return (pref or c or [None])[0]
 
+    def _meant_mode(self, d: Device) -> Mode:
+        """The mode the user gave this device, also while an animation has borrowed it or the lights are off."""
+        name = self._anim_parked.get(d.key)
+        return (d.mode_named(name) if name else None) or self.director.true_mode(d)
+
+    def _user_mode(self, d: Device, m: Mode, save: bool = False):
+        """The user has decided on this mode: nothing remembered from before may come back over it."""
+        self._anim_parked.pop(d.key, None)
+        self._off.discard(d.key)
+        self.director.picked(d)
+        self.client.update_mode(d, m, save)
+
     def _ensure_per_led(self, d: Device) -> bool:
         if d.current_mode.color_mode == MODE_COLORS_PER_LED:
             return True
         m = self._per_led_mode(d)
         if not m:
             return False
-        self.client.update_mode(d, m)
+        self._user_mode(d, m)
         if d is self.dev:
             self.effects.refresh_active()
         return True
 
     def _paint_leds(self, leds: List[int]):
-        if not self.dev or not self._ensure_per_led(self.dev):
-            return
         col = qcolor_to_u32(self.color_panel.color())
-        base = self.base_colors.setdefault(self.dev.index, list(self.dev.colors))
-        for led in leds:
-            if led < len(base):
-                base[led] = col
-        self._queue_leds(self.dev)
+        self._set_targets({led: col for led in leds})
 
     def _set_targets(self, mapping: Dict[int, int], dev: Optional[Device] = None):
         d = dev or self.dev
@@ -3288,8 +3534,9 @@ class MainWindow(QMainWindow):
             return
         base = self.base_colors.setdefault(d.index, list(d.colors))
         for led, col in mapping.items():
-            if led < len(base):
+            if 0 <= led < len(base):
                 base[led] = col
+        self._off.discard(d.key)
         self._queue_leds(d)
 
     def _queue_leds(self, d: Device):
@@ -3298,28 +3545,22 @@ class MainWindow(QMainWindow):
             self._flush_timer.start(50)
 
     def _flush(self):
-        if not self.client.connected:
-            return
-        try:
-            for idx in list(self._pending_leds):
-                d = self.client.devices[idx]
-                base = self.base_colors[idx]
-                f = self.dim.get(idx, 100) / 100.0
-                out = (
-                    list(base) if f >= 0.999 else [rgb_to_u32(*(int(x * f + 0.5) for x in u32_to_rgb(c))) for c in base]
-                )
-                if self.engine and self.engine_dev is d:
-                    self.engine.background = out  # effect renders on top of the new colors
-                    self._fx_last_frame = None
-                else:
-                    self.director.send(d, out)
-                if d is self.dev:
-                    self.canvas.set_colors(out)
-            self._pending_leds.clear()
-            self._refresh_tabs()
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._try_reconnect()
+        pending, self._pending_leds = self._pending_leds, set()
+        for idx in pending:
+            d = self._dev_at(idx)
+            if d is None:
+                continue  # it went away meanwhile; its colors are kept in _looks
+            out = self._shown_base(d)
+            if self.engine and self.engine_dev is d:
+                if d.key not in self._anim_touched:
+                    self.engine.set_background(out)  # effect renders on top of the new colors
+            elif d.key not in self._anim_touched:  # else the animation shows them in its next frame, if at all
+                self.director.send(d, out)
+            else:
+                self._anim_last.pop(d.index, None)
+            if d is self.dev:
+                self.canvas.set_colors(out)
+        self._refresh_tabs()
 
     # ------------------------------------------------------- color apply
     def _apply_color_to_device(self, d: Device, c: QColor, leds: Optional[Set[int]] = None):
@@ -3344,7 +3585,7 @@ class MainWindow(QMainWindow):
             m.color_mode = MODE_COLORS_MODE_SPECIFIC
         n = len(m.colors) or max(1, m.colors_min)
         m.colors = [col] * n
-        self.client.update_mode(d, m)
+        self._user_mode(d, m)
         if d is self.dev:
             if m.index != prev_mode or m.color_mode != prev_cm:
                 self.effects.refresh_active()  # effect switched: rebuild once
@@ -3353,47 +3594,38 @@ class MainWindow(QMainWindow):
             self.canvas.set_fallback(device_colors_preview(d))
 
     def _active_color_changed(self, c: QColor, live: bool):
-        if not self.dev:
+        if not self.dev or self.canvas.mode == "paint":  # while painting it just sets the brush
             return
-        try:
-            if self.canvas.mode == "paint":
-                return  # just sets the brush
-            if self.canvas.mode == "select":
-                if self.canvas.selected:
-                    self._apply_color_to_device(self.dev, c, set(self.canvas.selected))
-                return
-            # whole device (+ sync)
-            targets = self.client.devices if self.sync_chk.isChecked() else [self.dev]
-            for d in targets:
-                if (
-                    self._per_led_mode(d)
-                    and d.led_names
-                    and (d.current_mode.color_mode == MODE_COLORS_PER_LED or not d.current_mode.has_mode_colors)
-                ):
-                    self._apply_color_to_device(d, c)  # per-LED: coalesced by the frame timer
-                else:
-                    # effect-colored devices (mouse): a mode write per wheel pixel floods the firmware,
-                    # so send at most every 150 ms while dragging and always once on release
-                    self._pending_mode_color[d.index] = QColor(c)
-                    if not live:
-                        self._mode_timer.stop()
-                        self._flush_mode_colors()
-                    elif not self._mode_timer.isActive():
-                        self._mode_timer.start(150)
-            self._refresh_tabs()
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._try_reconnect()
+        if self.canvas.mode == "select":
+            if self.canvas.selected:
+                self._apply_color_to_device(self.dev, c, set(self.canvas.selected))
+            return
+        for d in self._shown if self.sync_chk.isChecked() else [self.dev]:  # whole device (+ sync)
+            if (
+                self._per_led_mode(d)
+                and d.led_names
+                and (d.current_mode.color_mode == MODE_COLORS_PER_LED or not d.current_mode.has_mode_colors)
+            ):
+                self._apply_color_to_device(d, c)  # per-LED: coalesced by the frame timer
+            else:
+                # effect-colored devices (mouse): a mode write per wheel pixel floods the firmware,
+                # so send at most every 150 ms while dragging and always once on release
+                self._pending_mode_color[d.index] = QColor(c)
+        if self._pending_mode_color:
+            if not live:
+                self._mode_timer.stop()
+                self._flush_mode_colors()
+            elif not self._mode_timer.isActive():
+                self._mode_timer.start(150)
+        self._refresh_tabs()
 
     def _flush_mode_colors(self):
         pending, self._pending_mode_color = self._pending_mode_color, {}
-        try:
-            for idx, c in pending.items():
-                self._apply_color_to_device(self.client.devices[idx], c)
-            self._refresh_tabs()
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._try_reconnect()
+        for idx, c in pending.items():
+            d = self._dev_at(idx)
+            if d is not None:
+                self._apply_color_to_device(d, c)
+        self._refresh_tabs()
 
     def _fill_active(self):
         if not self.dev:
@@ -3402,7 +3634,7 @@ class MainWindow(QMainWindow):
         if self.canvas.mode == "select" and self.canvas.selected:
             self._apply_color_to_device(self.dev, c, set(self.canvas.selected))
         else:
-            for d in self.client.devices if self.sync_chk.isChecked() else [self.dev]:
+            for d in self._shown if self.sync_chk.isChecked() else [self.dev]:
                 self._apply_color_to_device(d, c)
         self._refresh_tabs()
 
@@ -3457,80 +3689,76 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- modes
     def _mode_picked(self, m: Mode):
-        if not self.dev:
+        d = self.dev
+        if not d:
             return
-        if self.engine_dev is self.dev:
+        if self.engine_dev is d:
             self._stop_app_effect()
-        try:
-            if m.has_mode_colors and m.color_mode != MODE_COLORS_RANDOM and all(c == 0 for c in m.colors):
-                m.colors = [qcolor_to_u32(self.color_panel.color())] * max(1, len(m.colors) or m.colors_min)
-            self.client.update_mode(self.dev, m)
-            if m.color_mode == MODE_COLORS_PER_LED:
-                self._queue_leds(self.dev)
-            self.effects.refresh_active()
-            self.canvas.set_fallback(device_colors_preview(self.dev))
-            self._refresh_tabs()
-            self.statusBar().showMessage(f"{self.dev.name}: {m.name}", 2500)
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._try_reconnect()
+        if m.has_mode_colors and m.color_mode != MODE_COLORS_RANDOM and all(c == 0 for c in m.colors):
+            m.colors = [qcolor_to_u32(self.color_panel.color())] * max(1, len(m.colors) or m.colors_min)
+        self._user_mode(d, m)
+        if m.color_mode == MODE_COLORS_PER_LED:
+            self._queue_leds(d)
+        self.effects.refresh_active()
+        self.canvas.set_fallback(device_colors_preview(d))
+        self._refresh_tabs()
+        self.statusBar().showMessage(f"{d.name}: {m.name}", 2500)
 
     def _mode_params_changed(self):
         if not self.dev:
             return
-        try:
-            self.client.update_mode(self.dev, self.dev.current_mode)
-            self.canvas.set_fallback(device_colors_preview(self.dev))
-            self._refresh_tabs()
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._try_reconnect()
+        self.client.update_mode(self.dev, self.dev.current_mode)
+        self.canvas.set_fallback(device_colors_preview(self.dev))
+        self._refresh_tabs()
 
     def _save_mode_to_device(self):
         if self.dev:
-            self.client.update_mode(self.dev, self.dev.current_mode, save=True)
+            self._user_mode(self.dev, self.dev.current_mode, save=True)
             self.statusBar().showMessage(f"Stored '{self.dev.current_mode.name}' in {self.dev.name}'s memory", 4000)
 
     def _effect_everywhere(self):
         if not self.dev:
             return
         src = self.dev.current_mode
-        for d in self.client.devices:
-            if d is self.dev:
-                continue
-            m = d.mode_named(src.name)
+        for d in self._shown:
+            m = d.mode_named(src.name) if d is not self.dev else None
             if not m:
                 continue
             if m.has_speed and src.has_speed:
-                lo, hi = sorted((m.speed_min, m.speed_max))
-                slo, shi = sorted((src.speed_min, src.speed_max))
-                m.speed = int(lo + (src.speed - slo) / max(1, shi - slo) * (hi - lo))
+                # min > max is a scale that counts down (slowest = highest number): keep its direction
+                t = (src.speed - src.speed_min) / ((src.speed_max - src.speed_min) or 1)
+                m.speed = round(m.speed_min + t * (m.speed_max - m.speed_min))
             if m.has_brightness and src.has_brightness:
-                lo, hi = sorted((m.brightness_min, m.brightness_max))
-                slo, shi = sorted((src.brightness_min, src.brightness_max))
-                m.brightness = int(lo + (src.brightness - slo) / max(1, shi - slo) * (hi - lo))
+                t = (src.brightness - src.brightness_min) / ((src.brightness_max - src.brightness_min) or 1)
+                m.brightness = round(m.brightness_min + t * (m.brightness_max - m.brightness_min))
             if m.has_mode_colors and src.colors:
                 m.colors = [
                     src.colors[i % len(src.colors)]
                     for i in range(max(m.colors_min, min(len(src.colors), m.colors_max)))
                 ]
                 m.color_mode = src.color_mode if src.color_mode != MODE_COLORS_PER_LED else m.color_mode
-            self.client.update_mode(d, m)
+            self._user_mode(d, m)
+            if m.color_mode == MODE_COLORS_PER_LED:
+                self._queue_leds(d)
         self._refresh_tabs()
         self.statusBar().showMessage(f"'{src.name}' applied to every device that has it", 3000)
 
     def _everything_off(self):
+        self._stop_app_effect()  # the next key press would switch the keyboard on again
         if self._anim_kind:
             self._set_animation(None)
-        for d in self.client.devices:
+        for d in self._shown:
             off = d.mode_named("Off")
             if off:
-                self.client.update_mode(d, off)
+                self._user_mode(d, off)
             elif d.led_names and self._per_led_mode(d):
-                self.client.update_mode(d, self._per_led_mode(d))
+                self._user_mode(d, self._per_led_mode(d))
+                self._pending_leds.discard(d.index)
                 self.director.send(d, [0] * len(d.colors))
-        if self.dev:
-            self._select_device(self.dev.index)
+            self._off.add(d.key)
+        self._refresh_device()
+        if self.dev and self.dev.current_mode.color_mode == MODE_COLORS_PER_LED:
+            self.canvas.set_colors([0] * len(self.dev.colors))
 
     # ------------------------------------------------------- app effects
     def _app_effect_picked(self, kind: str):
@@ -3540,9 +3768,12 @@ class MainWindow(QMainWindow):
 
     def _start_app_effect(self, d: Device, kind: str, settings: EffectSettings):
         self._stop_app_effect(keep_mode=True)
-        if not self._ensure_per_led(d):
+        live = self._per_led_mode(d)
+        if live is None:
             self.statusBar().showMessage("This device has no per-key mode, so typing effects can't run on it.", 5000)
             return
+        if d.current_mode is not live:  # not just any mode with a color per key: some store every frame in flash
+            self._user_mode(d, live)
         geoms = build_geometry(d)
         pos = {g.led: g.centre() for g in geoms}
         name_to_led = {(n[5:] if n.startswith("Key: ") else n): i for i, n in enumerate(d.led_names)}
@@ -3550,14 +3781,19 @@ class MainWindow(QMainWindow):
         settings.fps = int(self.settings.get("fx_fps", settings.fps))
         self.engine = EffectEngine(pos, name_to_led, lambda: self._active_rgb())
         self.engine.settings = settings
+        self.engine.set_background(self._shown_base(d))
         self.engine_dev, self.engine_kind = d, kind
-        self._queue_leds(d)  # pushes current colors into engine.background
-        paths = find_keyboard_events(d.name)
-        self.listener = KeyListener(paths, self.engine.key_pressed)
+        self._off.discard(d.key)
+        self._fx_last_frame = None
+        name = d.name
+        self.listener = KeyListener(
+            find_keyboard_events(name), self.engine.key_pressed, lambda: find_keyboard_events(name)
+        )
         self.listener.start()
         QTimer.singleShot(400, self._report_listener)
         self._fx_timer.start(int(1000 / max(10, settings.fps)))
-        self.effects.set_app_effect(kind, settings)
+        if d is self.dev:
+            self.effects.set_app_effect(kind, settings)
         self.tray.setToolTip(f"{APP_NAME} — {kind} running")
         self._refresh_tabs()
 
@@ -3575,25 +3811,19 @@ class MainWindow(QMainWindow):
                 "Couldn't read key presses: " + (self.listener.error or "no keyboard input device found") + why
             )
 
-    def _stop_app_effect(self, keep_mode: bool = False):
+    def _stop_app_effect(self, keep_mode: bool = False):  # noqa: ARG002
         if self.listener:
             self.listener.stop()
             self.listener = None
         self._fx_timer.stop()
         self._pulse_followers(restore=True)
-        if self.engine and self.engine_dev:
-            d = self.engine_dev
-            base = self.base_colors.get(d.index, list(d.colors))
-            self.engine = None
-            self.engine_dev = self.engine_kind = None
-            try:
-                self.director.send(d, base)  # back to the plain colors
-            except DeviceError:
-                pass
+        d = self.engine_dev
+        self.engine = self.engine_dev = self.engine_kind = None
+        if d is not None and d.key not in self._anim_touched:
+            base = self._shown_base(d)
+            self.director.send(d, base)  # back to the plain colors
             if d is self.dev:
                 self.canvas.set_colors(base)
-        self.engine = None
-        self.engine_dev = self.engine_kind = None
         self.effects.set_app_effect(None)
         self.tray.setToolTip(APP_NAME)
 
@@ -3604,6 +3834,7 @@ class MainWindow(QMainWindow):
     def _app_settings_changed(self):
         if self.engine:
             self.engine.settings = self.effects.app_settings
+            self.engine.refresh()
             self._fx_timer.setInterval(int(1000 / max(10, self.engine.settings.fps)))
 
     def _fx_test(self):
@@ -3611,22 +3842,16 @@ class MainWindow(QMainWindow):
             self.engine.key_pressed(random.choice(list(self.engine.name_to_led)))
 
     def _fx_tick(self):
-        if not self.engine or not self.engine_dev or not self.client.connected:
+        if not self.engine or not self.engine_dev:
             return
         frame = self.engine.tick()
-        if frame is None:
+        if frame is None or not self.client.is_here(self.engine_dev):  # being looked for: it goes on afterwards
             return
         self._pulse_followers()
         if frame == self._fx_last_frame:
             return
         self._fx_last_frame = frame
-        try:
-            self.director.send(self.engine_dev, frame)
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._stop_app_effect()
-            self._try_reconnect()
-            return
+        self.director.send(self.engine_dev, frame)
         if self.engine_dev is self.dev:
             self.canvas.set_colors(frame)
 
@@ -3641,7 +3866,7 @@ class MainWindow(QMainWindow):
         self._anim_kind = kind
         if remember:
             self.settings["animation"] = self._animation_dict()
-            save_json(SETTINGS_FILE, self.settings)
+            self._save_settings()
         self.anim_actions[kind].setChecked(True)
         near = min(self.anim_speeds, key=lambda v: abs(v - self._anim_speed))
         self.anim_speeds[near].setChecked(True)
@@ -3653,7 +3878,7 @@ class MainWindow(QMainWindow):
                 self.anim_actions[None].setChecked(True)
                 if remember:
                     self.settings["animation"] = self._animation_dict()
-                    save_json(SETTINGS_FILE, self.settings)
+                    self._save_settings()
         else:
             audio.stop()
         self.anim_btn.setText(f"✨  {animations.NAMES[kind]}" if kind else "✨  Animate")
@@ -3671,15 +3896,29 @@ class MainWindow(QMainWindow):
         if not was:
             self._anim_t0 = time.monotonic()
             self._anim_pos.clear()
-            for d in self.client.devices:  # devices showing an onboard effect join in; room lights decide themselves
-                if d.led_names and not getattr(self.client.driver_for(d), "keeps_state", False):
-                    if d.current_mode.color_mode != MODE_COLORS_PER_LED and self._per_led_mode(d) is not None:
-                        self._anim_parked[d.index] = d.active_mode  # it gets this effect back afterwards
-                    self._ensure_per_led(d)
+            self._join_animation(self._shown)
+        self._off.clear()
         self._anim_timer.start(int(1000 / max(10, int(self.settings.get("fx_fps", 24)))))
         if not self.engine:
             self.tray.setToolTip(f"{APP_NAME} — {animations.NAMES[kind]} running")
         self._anim_tick()
+
+    def _join_animation(self, devices: List[Device]):
+        """Devices showing an onboard effect join in, and get that effect back afterwards; room lights decide
+        for themselves. An onboard mode that merely takes a color per key counts as an effect too: painting
+        frames into one may wear out the device's memory."""
+        for d in devices:
+            live = self._per_led_mode(d) if d.led_names else None
+            if live is None or d.current_mode is live or d.name in self._anim_skip:
+                continue
+            if getattr(self.client.driver_for(d), "keeps_state", False):
+                continue
+            was = self._meant_mode(d).name
+            self.director.picked(d)
+            self._anim_parked[d.key] = was
+            self.client.update_mode(d, live)
+            if d is self.dev:
+                self.effects.refresh_active()
 
     def _animation_dict(self) -> dict:
         return {
@@ -3692,7 +3931,7 @@ class MainWindow(QMainWindow):
 
     def _status_devices(self) -> Dict[str, str]:
         """Connected devices that show a sensor: name -> source."""
-        names = {d.name for d in self.client.devices}
+        names = {d.name for d in self._shown}
         return {n: src for n, src in self._anim_status.items() if n in names and src in sensors.SOURCES}
 
     def _sync_status_devices(self):
@@ -3702,46 +3941,45 @@ class MainWindow(QMainWindow):
     def _battery_info(self, d: Device):
         """(percent, on cable) as last read, or None. Asking the device waits for its turn on the I/O thread,
         so it happens in the background; the title updates when the answer arrives."""
-        if not hasattr(self.client.driver_for(d), "battery"):
+        if not callable(getattr(self.client.driver_for(d), "battery", None)):
             return None
-        asked, info = self._battery_cache.get(d.name, (-1e9, None))
-        if time.monotonic() - asked > 60 and d.name not in self._battery_asking:
-            self._battery_asking.add(d.name)
+        key = d.key
+        asked, info = self._battery_cache.get(key, (-1e9, None))
+        if time.monotonic() - asked > 60 and key not in self._battery_asking:
+            self._battery_asking.add(key)
 
-            def work(dev=d):
+            def work():
                 try:
-                    got = self.client.battery(dev)
+                    got = self.client.battery(d)
                 except Exception:  # noqa: BLE001 - the device may have gone meanwhile
                     got = None
                 try:
-                    self.batteryRead.emit(dev.name, got)
+                    self.batteryRead.emit(key, got)
                 except RuntimeError:
                     pass  # the window is gone
 
             threading.Thread(target=work, name="rgbdeck-battery", daemon=True).start()
         return info
 
-    def _battery_arrived(self, name: str, info):
-        self._battery_asking.discard(name)
-        previous = self._battery_cache.get(name, (0.0, None))[1]
-        self._battery_cache[name] = (time.monotonic(), info)
-        if self.dev is not None and self.dev.name == name and info != previous:
-            self._select_device(self.dev.index)
+    def _battery_arrived(self, key: tuple, info):
+        self._battery_asking.discard(key)
+        previous = self._battery_cache.get(key, (0.0, None))[1]
+        self._battery_cache[key] = (time.monotonic(), info)
+        if self.dev is not None and self.dev.key == key and info != previous:
+            self._show_title()
         # running low: one red flash on everything and a tray note, at most every 10 minutes
         if not info or info[1] or info[0] >= 15 or self.director.dark:
             return
-        if time.monotonic() - self._battery_warned.get(name, -1e9) < 600:
+        if time.monotonic() - self._battery_warned.get(key, -1e9) < 600:
             return
-        self._battery_warned[name] = time.monotonic()
+        self._battery_warned[key] = time.monotonic()
         self.director.flash((255, 30, 30), 3)
         if self.tray.isVisible():
-            self.tray.showMessage(APP_NAME, f"{name}: battery at {info[0]} %", QSystemTrayIcon.Warning, 8000)
+            self.tray.showMessage(APP_NAME, f"{key[0]}: battery at {info[0]} %", QSystemTrayIcon.Warning, 8000)
 
     def _battery_check(self):
         """Every few minutes: have wireless devices report their battery (in the background)."""
-        if self._scanning:
-            return
-        for d in self.client.devices:
+        for d in self._shown:
             self._battery_info(d)
 
     def _load_animation(self, saved: dict, remember: bool = False):
@@ -3753,7 +3991,7 @@ class MainWindow(QMainWindow):
         self._set_animation(saved.get("kind"), saved.get("speed", 50), remember=remember)
 
     def _customize_animation(self):
-        AnimateDialog(self).exec()
+        run_dialog(AnimateDialog(self))
 
     def _anim_devices(self) -> List[tuple]:
         """(device, what it plays) for every device an animation may drive right now: per-LED capable, not on
@@ -3761,8 +3999,8 @@ class MainWindow(QMainWindow):
         or "status:<sensor>" for a device set to show a sensor."""
         out = []
         status = self._status_devices()
-        for d in self.client.devices:
-            if not d.led_names or self._per_led_mode(d) is None:
+        for d in self._shown:
+            if not d.led_names or self._per_led_mode(d) is None or not self.client.is_here(d):
                 continue
             kind = f"status:{status[d.name]}" if d.name in status else self._anim_kind
             if kind is None or (d.name in self._anim_skip and d.name not in status):
@@ -3770,86 +4008,77 @@ class MainWindow(QMainWindow):
             drv = self.client.driver_for(d)
             if d.current_mode.color_mode != MODE_COLORS_PER_LED:
                 continue  # the user picked an onboard effect / scene for this one: leave it alone
+            if d.key in self._off:
+                continue
             if getattr(drv, "keeps_state", False) and not any(self._shown_base(d)):
                 continue  # a room light that is off: an animation must not switch it on
             out.append((d, kind))
         return out
 
     def _anim_tick(self):
-        if self._scanning or not self.client.connected:
-            return
         t = time.monotonic() - self._anim_t0
         signal = audio.levels() if self._anim_kind in animations.NEEDS_AUDIO else None
-        try:
-            for d, kind in self._anim_devices():
-                pos = self._anim_pos.get(d.index)
-                if pos is None or len(pos[0]) != len(d.colors):
-                    centres = effect_positions(d)
-                    xs, ys = animations.normalise([centres.get(i, (0.0, 0.0)) for i in range(len(d.colors))])
-                    if getattr(self.client.driver_for(d), "slow_colors", False):
-                        xs, ys = [0.5] * len(xs), [0.5] * len(ys)  # one color per frame is all it can keep up with
-                    pos = self._anim_pos[d.index] = (xs, ys)
-                base = self.base_colors.get(d.index, list(d.colors))
-                if kind.startswith("status:"):
-                    frame = animations.render("status", t, pos[0], pos[1], base, 50, None, sensors.level(kind[7:]))
-                else:
-                    frame = animations.render(
-                        kind, t, pos[0], pos[1], base, self._anim_speed, self._anim_palette or None, signal
-                    )
-                f = self.dim.get(d.index, 100) / 100.0
-                if f < 0.999:
-                    frame = [rgb_to_u32(*(int(x * f + 0.5) for x in u32_to_rgb(c))) for c in frame]
-                self._anim_touched.add(d.index)
-                if self.engine and self.engine_dev is d:
-                    self.engine.background = frame  # typing effects render on top of the animation
-                    if self.engine.busy:
-                        continue
-                    self._fx_last_frame = None
-                if self._anim_last.get(d.index) == frame:
-                    continue  # nothing moved (a steady temperature, silence): no need to send it again
-                self._anim_last[d.index] = frame
-                self.director.send(d, frame)
-                if d is self.dev:
-                    self.canvas.set_colors(frame)
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            self._try_reconnect()
+        for d, kind in self._anim_devices():
+            pos = self._anim_pos.get(d.index)
+            if pos is None or len(pos[0]) != len(d.colors):
+                centres = effect_positions(d)
+                xs, ys = animations.normalise([centres.get(i, (0.0, 0.0)) for i in range(len(d.colors))])
+                if getattr(self.client.driver_for(d), "slow_colors", False):
+                    xs, ys = [0.5] * len(xs), [0.5] * len(ys)  # one color per frame is all it can keep up with
+                pos = self._anim_pos[d.index] = (xs, ys)
+            base = self.base_colors.get(d.index, list(d.colors))
+            if kind.startswith("status:"):
+                frame = animations.render("status", t, pos[0], pos[1], base, 50, None, sensors.level(kind[7:]))
+            else:
+                frame = animations.render(
+                    kind, t, pos[0], pos[1], base, self._anim_speed, self._anim_palette or None, signal
+                )
+            frame = dimmed(frame, self.dim.get(d.index, 100))
+            self._anim_touched.add(d.key)
+            if self.engine and self.engine_dev is d:
+                self.engine.set_background(frame)  # typing effects render on top of the animation and send it
+                continue
+            if self._anim_last.get(d.index) == frame:
+                continue  # nothing moved (a steady temperature, silence): no need to send it again
+            self._anim_last[d.index] = frame
+            self.director.send(d, frame, passing=True)
+            if d is self.dev:
+                self.canvas.set_colors(frame)
+
+    def _end_animation_on(self, d: Device):
+        """Back to the onboard effect the device showed before the animation borrowed it, or its own colors."""
+        touched = d.key in self._anim_touched
+        self._anim_touched.discard(d.key)
+        self._anim_last.pop(d.index, None)
+        name = self._anim_parked.pop(d.key, None)
+        was = d.mode_named(name) if name else None
+        if was is not None and d.current_mode.color_mode == MODE_COLORS_PER_LED and self.engine_dev is not d:
+            self.client.update_mode(d, was)
+            if self.director.dark:
+                self.director.park(d)
+            if d is self.dev:
+                self._refresh_device()
+            return
+        if not touched:
+            return
+        base = self._shown_base(d)
+        if self.engine and self.engine_dev is d:
+            self.engine.set_background(base)
+            return
+        self.director.send(d, base, passing=True)  # switched off by phone in the meantime: it stays off
+        if d is self.dev:
+            self.canvas.set_colors(base)
 
     def _restore_after_animation(self):
-        touched, self._anim_touched = self._anim_touched, set()
         status = self._status_devices()
-        parked, self._anim_parked = self._anim_parked, {}
-        for d in self.client.devices:
-            if d.name in status:
-                continue
-            was = parked.get(d.index)
-            if was is not None and was < len(d.modes) and d.current_mode.color_mode == MODE_COLORS_PER_LED:
-                try:  # it was showing an onboard effect before the animation borrowed it: give that back
-                    self.client.update_mode(d, d.modes[was])
-                except DeviceError:
-                    pass
-                if d is self.dev:
-                    self._select_device(d.index)
-                continue
-            if d.index not in touched:
-                continue
-            base = self._shown_base(d)
-            try:
-                if self.engine and self.engine_dev is d:
-                    self.engine.background = base
-                    self._fx_last_frame = None
-                self.director.send(d, base)
-            except DeviceError:
-                continue
-            if d is self.dev:
-                self.canvas.set_colors(base)
+        for d in self._shown:
+            if d.name not in status:
+                self._end_animation_on(d)
 
     # ----------------------------------------------- lights that pulse along
     def _shown_base(self, d: Device) -> List[int]:
         """The device's plain colors as they are sent (base colors with its dimming applied)."""
-        base = self.base_colors.get(d.index, list(d.colors))
-        f = self.dim.get(d.index, 100) / 100.0
-        return list(base) if f >= 0.999 else [rgb_to_u32(*(int(x * f + 0.5) for x in u32_to_rgb(c))) for c in base]
+        return dimmed(self.base_colors.get(d.index, d.colors), self.dim.get(d.index, 100))
 
     def _pulse_followers(self, restore: bool = False):
         """Room lights have no keys to ripple across, so they flash toward the color of each key press while a
@@ -3860,9 +4089,9 @@ class MainWindow(QMainWindow):
         quiet = level < 0.02
         if quiet and not self._follow_last:
             return
-        for d in self.client.devices:
+        for d in self._shown:
             pulsing = d.index in self._follow_last
-            if d is self.engine_dev or not (pulsing or self.settings.get("fx_follow", True)):
+            if d is self.engine_dev or d.key in self._off or not (pulsing or self.settings.get("fx_follow", True)):
                 continue
             if not getattr(self.client.driver_for(d), "follows_typing", False):
                 continue
@@ -3879,10 +4108,7 @@ class MainWindow(QMainWindow):
             if self._follow_last.get(d.index) == out or (quiet and not pulsing):
                 continue
             self._follow_last[d.index] = out
-            try:
-                self.director.send(d, out)
-            except DeviceError:
-                continue
+            self.director.send(d, out, passing=True)
             if d is self.dev:
                 self.canvas.set_colors(out)
         if quiet:
@@ -3896,21 +4122,23 @@ class MainWindow(QMainWindow):
                     "name": d.name,
                     "serial": d.serial,
                     "type": d.type_name,
-                    "active_mode": d.active_mode,
+                    "location": d.location,
+                    "mode": self._meant_mode(d).name,
+                    "active_mode": self._meant_mode(d).index,  # for versions that do not know "mode"
                     "modes": {
                         m.name: {
                             "speed": m.speed,
                             "brightness": m.brightness,
                             "direction": m.direction,
                             "color_mode": m.color_mode,
-                            "colors": m.colors,
+                            "colors": list(m.colors),  # copies: a saved look must not change with the devices
                         }
                         for m in d.modes
                     },
-                    "colors": self.base_colors.get(d.index, list(d.colors)),
+                    "colors": list(self.base_colors.get(d.index, d.colors)),
                     "dim": self.dim.get(d.index, 100),
                 }
-                for d in self.client.devices
+                for d in self._shown
             ],
             "app_effect": (
                 {
@@ -3931,7 +4159,7 @@ class MainWindow(QMainWindow):
                 w.hide()
                 w.deleteLater()
         auto = self.settings.get("autostart_preset") if autostart_enabled("apply") else None
-        for name in sorted(self.presets):
+        for name in in_order(self.presets):
             c = PresetCard(name, self.presets[name], name == auto)
             c.clicked.connect(lambda _c=False, n=name: self._apply_preset(n))
             c.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -3951,30 +4179,35 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Saved preset '{name.strip()}'", 3000)
 
     def _apply_preset(self, name):
-        if name in self.presets:
-            self._last_preset = name
-            self._apply_snap(self.presets[name], f"Preset '{name}' applied")
+        if name not in self.presets:
+            return
+        self._last_preset = name
+        if self._first_scan and self._scanning:  # what is still being looked for gets it when it is found
+            self._apply_after_scan = (name, {d.key for d in self._shown})
+            if not self._shown:
+                return
+        self._apply_snap(self.presets[name], f"Preset '{name}' applied")
 
     def _apply_snap(self, snap: dict, message: str = ""):
         """Put a stored look (a preset, or what was showing before a per-app profile took over) on the devices."""
         self._stop_app_effect()
         if self._anim_kind:
             self._set_animation(None)  # a preset is a fixed look
-        try:
-            apply_snapshot(self.client, snap, self.base_colors, self.dim)
-            self.director.refresh()  # master brightness / lights off apply to the new look too
-        except DeviceError as e:
-            self.statusBar().showMessage(f"Lost connection: {e}")
-            return
+        self._pending_leds.clear()
+        self._pending_mode_color.clear()
+        self._off.clear()
+        apply_snapshot(self.client, snap, self.base_colors, self.dim, self._shown)
+        self.director.refresh()  # master brightness / lights off apply to the new look too
         fx = snap.get("app_effect")
         if fx:
-            d = next((x for x in self.client.devices if x.name == fx.get("device")), None)
+            d = next((x for x in self._shown if x.name == fx.get("device")), None)
             if d:
+                if fx.get("active_color") is not None:
+                    self.color_panel.setColor(u32_to_qcolor(int(fx["active_color"])))
                 self._start_app_effect(d, fx.get("kind", "ripple"), EffectSettings.from_dict(fx))
         if (snap.get("animation") or {}).get("kind"):
             self._load_animation(snap["animation"], remember=True)
-        if self.dev:
-            self._select_device(self.dev.index)
+        self._refresh_device()
         if message:
             self.statusBar().showMessage(message, 3000)
 
@@ -4021,35 +4254,25 @@ class MainWindow(QMainWindow):
             set_autostart("apply", ["--apply", name] if name else None)
         except OSError as e:
             log.error("could not update the login entry: %s", e)
-        save_json(SETTINGS_FILE, self.settings)
+        self._save_settings()
         self._refresh_presets()
 
     # ------------------------------------------------------------ connection
-    def _rescan(self):
-        self.start_scan()
-
-    def start_scan(self):
-        """Probe devices on a background thread so the window stays responsive (some probes take seconds)."""
-        if self._scanning:
-            self._scan_again = True  # e.g. a light was added while a scan was running: look once more after it
+    def start_scan(self, full: bool = True, also: tuple = ()):
+        """Look for devices on a background thread (some probes take seconds). full=False looks only where
+        something has changed, and at the driver modules in `also`; everything else goes on undisturbed."""
+        if self._scanning:  # e.g. a light was added while a scan was running: look once more after it
+            before = self._scan_again or (False, ())
+            self._scan_again = (full or before[0], tuple({*also, *before[1]}))
             return
         self._scanning = True
         self._scan_shown = None
-        self._scan_again = False
+        self._scan_again = None
         self._scan_error = ""
-        # what every device is meant to show (not the frame an animation or the dimmer sent last) and how far
-        # it is dimmed: devices that are still there after the scan carry on exactly as they were
-        self._scan_keep = {
-            (d.name, d.location): (list(self.base_colors.get(d.index, d.colors)), self.dim.get(d.index, 100))
-            for d in self.client.devices
-        }
-        if self.engine and self.engine_dev:
-            self._scan_resume_fx = (self.engine_dev.name, self.engine_kind, self.engine.settings)
-            self._stop_app_effect()
-        self.statusBar().showMessage("Scanning for devices…")
-        threading.Thread(target=self._scan_worker, name="rgbdeck-scan", daemon=True).start()
+        self.statusBar().showMessage("Looking for devices…")
+        threading.Thread(target=self._scan_worker, args=(full, also), name="rgbdeck-scan", daemon=True).start()
 
-    def _scan_worker(self):
+    def _scan_worker(self, full: bool, also: tuple):
         def progress():
             try:
                 self.scanProgress.emit()
@@ -4057,7 +4280,7 @@ class MainWindow(QMainWindow):
                 pass  # the window is gone
 
         try:
-            self.client.refresh(progress=progress)
+            self.client.refresh(progress=progress, only_changed=not full, also=also)
         except Exception as e:  # noqa: BLE001 - report, never crash the UI
             log.exception("device scan failed")
             self._scan_error = str(e)
@@ -4075,31 +4298,58 @@ class MainWindow(QMainWindow):
     def _scan_done(self):
         self._scan_show(final=True)
 
+    def _take_devices(self, devices: List[Device]):
+        """These are the devices now. Those that stayed are not touched; what the others showed is kept for when
+        they come back, and one that is back goes on where it left off."""
+        self._flush()  # colors picked a moment ago belong to the look that is kept
+        here, known = {id(d) for d in devices}, {id(d) for d in self._shown}
+        gone = [d for d in self._shown if id(d) not in here]
+        new = [d for d in devices if id(d) not in known]
+        for d in gone:
+            i = d.index
+            self._looks[d.key] = (self.base_colors.pop(i, list(d.colors)), self.dim.pop(i, 100))
+            for table in (self._anim_pos, self._anim_last, self._follow_last, self._pending_mode_color):
+                table.pop(i, None)
+            self.director.forget(i)
+        self._shown = devices
+        if not new and not gone and len(self.tabs) == len(devices):
+            return
+        self._restore_zone_sizes(new)
+        strangers = self._adopt_looks(new)
+        if self.engine is not None and self.engine_dev is not None and id(self.engine_dev) not in here:
+            self._move_app_effect(new)
+        self._populate_devices()
+        self._send_looks_again(new)
+        for d in new:
+            self.director.arrived(d)
+        if self._anim_kind:
+            self._join_animation(strangers)
+        self._sync_status_devices()
+
+    def _move_app_effect(self, new: List[Device]):
+        """The keyboard a typing effect runs on was looked for again: carry on with what was found."""
+        old = self.engine_dev
+        d = next((x for x in new if x.key == old.key), None) or next((x for x in new if x.name == old.name), None)
+        if d is None:
+            return  # not there right now; the effect waits for it
+        if d.led_names != old.led_names:
+            self._start_app_effect(d, self.engine_kind, self.engine.settings)
+            return
+        self.engine_dev = d
+        self._fx_last_frame = None
+        self.engine.set_background(self._shown_base(d))
+        self.engine.refresh()
+
     def _scan_show(self, final: bool):
-        devices = list(self.client.devices)
-        if self._scan_shown is None:  # nothing of this scan is on screen yet: start from a clean slate
-            self._follow_last.clear()
-            self.base_colors, self.dim = {}, {}
-            self._adopt_looks(devices)
-            self._populate_devices()
-            self.director.forget()
-            self._anim_pos.clear()
-            self._anim_last.clear()
-            self._anim_parked.clear()
-            self._sync_status_devices()
-            self._anim_touched.clear()
-        else:  # the first part is in use already: only add what came after it
-            known = {id(d) for d in self._scan_shown}
-            if any(id(d) not in known for d in devices) or len(devices) != len(self.tabs):
-                self._adopt_looks(devices)
-                self._populate_devices()
-                self._sync_status_devices()
+        self._take_devices(list(self.client.devices))
         if not final:
-            self._scan_shown = devices
-            self.statusBar().showMessage(f"{len(devices)} device(s) · still looking for lights on the network…")
+            self._scan_shown = list(self._shown)
+            self.statusBar().showMessage(f"{len(self._shown)} device(s) · still looking for lights on the network…")
             return
         self._scanning = False
         self._scan_shown = None
+        first, self._first_scan = self._first_scan, False
+        self._show_device_count()
         if self._update_startup_pending:
             self._update_startup_pending = False
             QTimer.singleShot(1500, self._startup_update_check)  # devices first, then the question to GitHub
@@ -4110,15 +4360,10 @@ class MainWindow(QMainWindow):
             self._anim_skip = {str(n) for n in (saved.get("skip") or [])}
             self._anim_status = {str(k): str(v) for k, v in (saved.get("status") or {}).items() if v in sensors.SOURCES}
             self._anim_speed = max(1, min(100, int(saved.get("speed", 50))))
-            if (saved.get("kind") or self._anim_status) and self.client.devices:
+            if saved.get("kind") or self._anim_status:
                 self._set_animation(saved.get("kind"), None, remember=False)
-        fx, self._scan_resume_fx = self._scan_resume_fx, None
-        if fx:
-            d = next((x for x in self.client.devices if x.name == fx[0]), None)
-            if d:
-                self._start_app_effect(d, fx[1], fx[2])
         err = self._scan_error or self.client.last_error
-        if not self.client.devices:
+        if not self._shown:
             if "can't open" in err or "Permission" in err:
                 self.statusBar().showMessage(
                     "Found devices but can't access them — close the vendor software (see Help → Troubleshooting)."
@@ -4131,10 +4376,18 @@ class MainWindow(QMainWindow):
                     "No supported devices connected — plug one in, it will be picked up automatically."
                 )
         elif err:
-            self.statusBar().showMessage(f"{len(self.client.devices)} device(s) · some failed: {err}", 8000)
+            self.statusBar().showMessage(f"{len(self._shown)} device(s) · some failed: {err}", 8000)
         pending, self._apply_after_scan = self._apply_after_scan, None
-        if pending and pending in self.presets and self.client.devices:
-            self._apply_preset(pending)
+        if pending and pending[0] in self.presets:
+            name, served = pending
+            if not served:
+                self._apply_preset(name)
+            else:
+                snap, late = self.presets[name], [d for d in self._shown if d.key not in served]
+                if late:
+                    apply_snapshot(self.client, snap, self.base_colors, self.dim, late)
+                    self.director.refresh()
+                    self._refresh_device()
         if self.previous_run_note:
             if "\n" in self.previous_run_note:  # there is a crash trace: worth pointing at
                 self.statusBar().showMessage(
@@ -4142,42 +4395,68 @@ class MainWindow(QMainWindow):
                 )
             self.previous_run_note = ""
         if self._scan_again:
-            QTimer.singleShot(0, self.start_scan)
-        elif (not self.client.devices or err) and self._scan_retries < len(SCAN_RETRY_AFTER):
+            again, self._scan_again = self._scan_again, None
+            QTimer.singleShot(0, lambda: self.start_scan(*again))
+        elif (not self._shown or err) and self._scan_retries < len(SCAN_RETRY_AFTER):
             # Right after login a device may still be busy with its own start-up, or held by a program that is
             # just starting too. Looking again a few times costs nothing; giving up after one look cost the
             # whole session.
             delay = SCAN_RETRY_AFTER[self._scan_retries]
             self._scan_retries += 1
             log.info(
-                "scan found %d device(s)%s; looking again in %d s", len(devices), " with problems" if err else "", delay
+                "%s scan found %d device(s)%s; looking again in %d s",
+                "first" if first else "this",
+                len(self._shown),
+                " with problems" if err else "",
+                delay,
             )
             QTimer.singleShot(delay * 1000, self._retry_scan)
 
-    def _adopt_looks(self, devices: List[Device]):
-        """Base colors and dimming for devices a scan has just handed over."""
-        keep = getattr(self, "_scan_keep", {})
+    def _adopt_looks(self, devices: List[Device]) -> List[Device]:
+        """Base colors and dimming for devices a scan has just handed over. Returns those never seen before."""
+        strangers = []
+        here = {d.key for d in self._shown}
         for d in devices:
-            if d.index in self.base_colors:
-                continue
-            base, dim = keep.get((d.name, d.location), (None, 100))
+            key = d.key
+            if key not in self._looks:  # replugged, it may have come back under another path
+                same = [k for k in self._looks if k[0] == d.name and k not in here]
+                if len(same) == 1:
+                    key = same[0]
+                    self.director.moved(key, d.key)
+                    if key in self._anim_parked:
+                        self._anim_parked[d.key] = self._anim_parked.pop(key)
+                    for keys in (self._anim_touched, self._off):
+                        if key in keys:
+                            keys.discard(key)
+                            keys.add(d.key)
+                    if self._selected == key:
+                        self._selected = d.key
+                else:
+                    strangers.append(d)
+            base, dim = self._looks.pop(key, (None, 100))
             self.base_colors[d.index] = base if base is not None and len(base) == len(d.colors) else list(d.colors)
             self.dim[d.index] = dim
+        return strangers
 
     def _retry_scan(self):
-        if not self._scanning and (not self.client.devices or self.client.last_error):
-            self.start_scan()
+        if not self._scanning and (not self._shown or self.client.last_error):
+            self.start_scan(full=not self._shown)
+
+    def _was_asleep(self) -> bool:
+        """True after the PC slept (or stood still for long). One of the two clocks stops during sleep, on every
+        system one or the other; the timer that asks this runs every 2 seconds."""
+        before, self._clock = self._clock, (time.time(), time.monotonic())
+        return max(self._clock[0] - before[0], self._clock[1] - before[1]) > 20.0
 
     def _poll_server(self):
-        if self._scanning:
+        if self._was_asleep():
+            log.info("the PC was asleep: sending every device its look again")
+            QTimer.singleShot(3000, self._after_sleep)  # USB devices need a moment to come back themselves
             return
         err = self.client.take_error()
         if err:
-            self.statusBar().showMessage(f"Device error: {err}")
-            if "gone" in err or "did not answer" in err:
-                self._try_reconnect()
-            return
-        if self._presence_asking:
+            self.statusBar().showMessage(f"Device error: {err}", 10000)
+        if self._scanning or self._presence_asking:
             return
         self._presence_asking = True
 
@@ -4194,43 +4473,59 @@ class MainWindow(QMainWindow):
 
         threading.Thread(target=work, name="rgbdeck-presence", daemon=True).start()
 
+    def _after_sleep(self):
+        """Many devices lose what was on them while the PC sleeps and fall back to their stored effect."""
+        for d in self._shown:
+            if not self.client.was_written(d) or getattr(self.client.driver_for(d), "keeps_state", False):
+                continue
+            self.client.update_mode(d, d.current_mode)
+            self._anim_last.pop(d.index, None)
+            if d is self.engine_dev:
+                self._fx_last_frame = None
+                self.engine.refresh()
+            elif d.current_mode.color_mode == MODE_COLORS_PER_LED:
+                if d.key in self._off:
+                    self.director.send(d, [0] * len(d.colors))
+                else:
+                    self._queue_leds(d)
+        self.start_scan(full=False)
+
     def _presence_arrived(self, changed: bool):
         self._presence_asking = False
         if changed and not self._scanning:
-            self._rescan()
-
-    def _try_reconnect(self):
-        self.statusBar().showMessage("A device stopped answering — looking again…")
-        self.dev = None
-        self.start_scan()
+            self.start_scan(full=False)
 
     def _open_lights(self):
         dlg = LightsDialog(self)
-        dlg.exec()
+        run_dialog(dlg)
+        dlg._timer.stop()
         if dlg.changed:
-            self.start_scan()
+            self.start_scan(full=False, also=("govee_lan", "wled"))
 
     def _open_automations(self):
         dlg = AutomationsDialog(self)
-        if dlg.exec() == QDialog.Accepted:
+        if run_dialog(dlg) == QDialog.Accepted:
             self.settings["automation"] = dlg.result_config()
-            save_json(SETTINGS_FILE, self.settings)
+            self._save_settings()
             self.automation.configure(self.settings["automation"])
 
     def _open_settings(self):
         dlg = SettingsDialog(dict(self.settings), self)
-        if dlg.exec() != QDialog.Accepted:
+        if run_dialog(dlg) != QDialog.Accepted:
             return
-        self.settings.update(dlg.apply())
-        save_json(SETTINGS_FILE, self.settings)
+        self.settings.update(dlg.apply(self.settings))
+        self._save_settings()
         self._apply_hotkey_setting()
         self._apply_remote_setting()
         self.sync_chk.setChecked(self.settings.get("sync", True))
+        period = int(1000 / max(10, int(self.settings.get("fx_fps", 24))))
         if self.engine:
             self.engine.settings.fps = int(self.settings.get("fx_fps", 24))
-            self._fx_timer.setInterval(int(1000 / max(10, self.engine.settings.fps)))
+            self._fx_timer.setInterval(period)
+        if self._anim_timer.isActive():
+            self._anim_timer.setInterval(period)
         if dlg.network_changed:
-            self.start_scan()
+            self.start_scan(full=False, also=("govee_lan", "wled"))
 
     def _show_troubleshooting(self):
         rules = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "70-rgbdeck.rules")
@@ -4343,12 +4638,7 @@ class MainWindow(QMainWindow):
             if cmd == "apply":
                 if arg not in self.presets:
                     reply = f"no preset named {arg!r}"
-                elif self._scanning:
-                    # At login this arrives while the devices are still being found: applying it now would
-                    # reach none of them, or only the first few.
-                    self._apply_after_scan = arg
-                    reply = f"applied {arg}"
-                else:
+                else:  # at login this arrives while devices are still being found: see _apply_preset
                     self._apply_preset(arg)
                     reply = f"applied {arg}"
             elif cmd == "show":
@@ -4356,8 +4646,7 @@ class MainWindow(QMainWindow):
                 reply = "ok"
             elif cmd == "do":
                 reply = self.director.command(arg)
-                if self.dev:
-                    self._select_device(self.dev.index)
+                self._refresh_device()
             elif cmd == "quit":
                 QTimer.singleShot(0, self._quit)
                 reply = "ok"
@@ -4453,7 +4742,7 @@ class MainWindow(QMainWindow):
             return
         cfg["last_check"] = time.time()
         self.settings["updates"] = cfg
-        save_json(SETTINGS_FILE, self.settings)
+        self._save_settings()
         if release is None:
             if manual:
                 QMessageBox.information(
@@ -4471,7 +4760,7 @@ class MainWindow(QMainWindow):
                 )
             else:
                 cfg["last_check"] = time.time() - updater.CHECK_EVERY + 900  # look again in a quarter of an hour
-                save_json(SETTINGS_FILE, self.settings)
+                self._save_settings()
             return
         if not manual and (cfg.get("skip") == release.version or time.time() < float(cfg.get("later_until", 0))):
             return
@@ -4503,7 +4792,7 @@ class MainWindow(QMainWindow):
         elif dlg.choice == "later":
             cfg["later_until"] = time.time() + updater.CHECK_EVERY
         self.settings["updates"] = cfg
-        save_json(SETTINGS_FILE, self.settings)
+        self._save_settings()
         dlg.deleteLater()
         if dlg.choice == "updated":
             global RESTART_COMMAND
@@ -4539,7 +4828,7 @@ class MainWindow(QMainWindow):
 
     def _fill_tray_presets(self):
         self.tray_presets.clear()
-        for name in sorted(self.presets):
+        for name in in_order(self.presets):
             a = self.tray_presets.addAction(name)
             a.triggered.connect(lambda _c=False, n=name: self._apply_preset(n))
         if not self.presets:
@@ -4553,7 +4842,7 @@ class MainWindow(QMainWindow):
         self.tray_bright[near].setChecked(True)
         if self.settings.get("master", 100) != d.master:
             self.settings["master"] = d.master
-            save_json(SETTINGS_FILE, self.settings)
+            self._save_settings_soon()
         if d.dark:
             self.statusBar().showMessage("Lights are off (tray icon → Lights on, or rgbdeck --on)")
         else:
@@ -4569,12 +4858,16 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
-        if not self.client.devices and not self._scanning:
+        if not self._shown and not self._scanning:
             self.start_scan()  # an empty window is the moment to look again, not to stay empty
 
     def _quit(self):
         self._really_quit = True
         self.close()
+        if not getattr(self, "_closing", False):
+            # Qt sends no close event to a window the system could not create (no desktop to draw on, a session that
+            # is being taken down): do the same work without it, instead of staying behind
+            self.closeEvent(QCloseEvent())
 
     def showEvent(self, e):
         super().showEvent(e)
@@ -4582,7 +4875,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         self.settings["palette"] = self.color_panel.palette_colors
-        save_json(SETTINGS_FILE, self.settings)
+        self._save_settings()
         if (
             (self.engine or self._anim_kind or self._status_devices())
             and not getattr(self, "_really_quit", False)
@@ -4599,13 +4892,18 @@ class MainWindow(QMainWindow):
                     6000,
                 )
                 self.settings["tray_hint_shown"] = True
-                save_json(SETTINGS_FILE, self.settings)
+                self._save_settings()
             return
         if getattr(self, "_closing", False):  # asked to end twice (Quit and the session ending at once)
             e.accept()
             return
         self._closing = True
         arm_exit_guard()  # from here on the program is ending: nothing may keep it around
+        self.hide()  # storing the look may take a moment; the window need not stand there meanwhile
+        for timer in (self._poll, self._battery_timer, self._update_timer, self._flush_timer, self._mode_timer):
+            timer.stop()
+        self._flush_mode_colors()  # the color picked a moment ago counts
+        self._flush()
         self._stop_app_effect()
         self.automation.shutdown()
         if self.remote is not None:
@@ -4627,14 +4925,19 @@ class MainWindow(QMainWindow):
     def _keep_look_on_close(self):
         """Make the current look outlive the app: store it in each device's memory where the hardware can, and
         re-apply what it can't (multi-color key layouts) at login through the 'Last look' preset."""
-        if not self.settings.get("keep_on_close", True) or not self.client.devices:
+        if not self.settings.get("keep_on_close", True) or not self._shown:
             return
         if self._scanning and self._scan_shown is None:
             return  # closed before the first devices were on screen: there is no look to keep yet
+        look = self._snapshot()  # before a mode is changed below just to store one color
         needs_login = False
         untouched = set()
-        for d in self.client.devices:
-            if getattr(self.client.driver_for(d), "keeps_state", False):
+        # Switched off by hand: the devices stay dark, and what is in their memory stays as it is. Off because the
+        # screen is locked or the PC goes to sleep: that is not a look, the one underneath is what is kept.
+        store = not self.director.dark or self.director.away_only
+        for d in self._shown:
+            drv = self.client.driver_for(d)
+            if drv is None or getattr(drv, "keeps_state", False):
                 continue  # e.g. a network light: it remembers its own colour / scene / power
             if not self.client.was_written(d):
                 # Nothing was sent to it in this session, so it still shows what it showed before, and the
@@ -4642,23 +4945,21 @@ class MainWindow(QMainWindow):
                 # Storing that guess would switch its lights off for good.
                 untouched.add(d.name)
                 continue
-            mode = d.current_mode
-            try:
-                if mode.has_per_led:
-                    keys = [c for c, n in zip(d.colors, d.led_names) if "Indicator" not in n] or list(d.colors)
-                    static = d.mode_named("Static")
-                    if keys and len(set(keys)) == 1 and static is not None and static.has_mode_colors:
-                        static.colors = [keys[0]]
-                        self.client.update_mode(d, static, save=True)  # one color: the device can remember it
-                        log.info("kept %s as static %06x in device memory", d.name, keys[0])
-                    else:
-                        needs_login = True  # per-key layout: only the app can restore it
-                else:
+            mode = self._meant_mode(d)
+            if not mode.has_per_led:
+                if store:
                     self.client.update_mode(d, mode, save=True)  # onboard effect: just ask the device to keep it
                     log.info("kept %s effect '%s' in device memory", d.name, mode.name)
-            except DeviceError as e:
-                log.warning("could not store the look in %s: %s", d.name, e)
-        look = self._snapshot()
+                continue
+            colors = [0] * len(d.colors) if d.key in self._off else dimmed(self._shown_base(d), self.director.master)
+            keys = [c for c, n in zip(colors, d.led_names) if "Indicator" not in n] or colors
+            static = d.mode_named("Static")
+            if not (keys and len(set(keys)) == 1 and static is not None and static.has_mode_colors):
+                needs_login = True  # per-key layout: only the app can restore it
+            elif store:
+                static.colors = [keys[0]] * max(1, static.colors_min)
+                self.client.update_mode(d, static, save=True)  # one color: the device can remember it
+                log.info("kept %s as static %06x in device memory", d.name, keys[0])
         if untouched:  # for those, the look remembered from the last time stays as it is
             before = {e.get("name"): e for e in (self.presets.get(LAST_LOOK) or {}).get("devices", [])}
             look["devices"] = [
@@ -4676,112 +4977,224 @@ class MainWindow(QMainWindow):
 # =============================================================================
 # preset application (shared with --apply)
 # =============================================================================
-def apply_snapshot(client: LocalBackend, snap: dict, base_colors: Optional[dict] = None, dim: Optional[dict] = None):
-    for entry in snap.get("devices", []):
-        dev = next(
-            (
-                d
-                for d in client.devices
-                if d.name == entry["name"] and (not entry.get("serial") or d.serial == entry["serial"])
-            ),
-            None,
-        ) or next((d for d in client.devices if d.name == entry["name"]), None)
-        if not dev:
+def apply_snapshot(
+    client: LocalBackend,
+    snap: dict,
+    base_colors: Optional[dict] = None,
+    dim: Optional[dict] = None,
+    devices: Optional[List[Device]] = None,
+):
+    """Put a stored look on these devices (None: all connected ones). Devices are found by name; two of a kind
+    by serial number or path, else in the order they were saved."""
+    left = list(client.devices if devices is None else devices)
+    for entry in snap.get("devices") or []:
+        same = [d for d in left if d.name == entry.get("name")]
+        if not same:
             continue
+        serial, place = entry.get("serial"), entry.get("location")
+        dev = (
+            next((d for d in same if serial and d.serial == serial), None)
+            or next((d for d in same if place and d.location == place), None)
+            or same[0]
+        )
+        left = [d for d in left if d is not dev]
+        saved_modes = entry.get("modes") or {}
         for m in dev.modes:
-            saved = entry.get("modes", {}).get(m.name)
+            saved = saved_modes.get(m.name)
             if saved:
                 m.speed, m.brightness = saved.get("speed", m.speed), saved.get("brightness", m.brightness)
                 m.direction, m.color_mode = saved.get("direction", m.direction), saved.get("color_mode", m.color_mode)
                 if saved.get("colors") is not None:
-                    m.colors = list(saved["colors"])
-        am = entry.get("active_mode", dev.active_mode)
-        if 0 <= am < len(dev.modes):
-            client.update_mode(dev, dev.modes[am])
-            if dev.modes[am].color_mode == MODE_COLORS_PER_LED and entry.get("colors"):
-                cols = list(entry["colors"])[: len(dev.colors)]
-                cols += [0] * (len(dev.colors) - len(cols))
-                f = entry.get("dim", 100) / 100.0
-                if base_colors is not None:
-                    base_colors[dev.index] = cols
-                if dim is not None:
-                    dim[dev.index] = entry.get("dim", 100)
-                out = cols if f >= 0.999 else [rgb_to_u32(*(int(x * f + 0.5) for x in u32_to_rgb(c))) for c in cols]
-                client.update_leds(dev, out)
+                    colors = [int(c) & 0xFFFFFF for c in saved["colors"]]
+                    if m.colors_max:
+                        colors = colors[: m.colors_max]
+                    m.colors = colors + [colors[-1] if colors else 0xFFFFFF] * (m.colors_min - len(colors))
+        # By name: a newer version may list a device's modes in another order. Older presets only have the
+        # position, and the names in the order of that time.
+        position = entry.get("active_mode", dev.active_mode)
+        name = entry.get("mode") or (list(saved_modes)[position] if 0 <= position < len(saved_modes) else None)
+        mode = dev.mode_named(name) if name else None
+        if mode is None and 0 <= position < len(dev.modes):
+            mode = dev.modes[position]
+        if mode is None:
+            continue
+        client.update_mode(dev, mode)
+        if entry.get("colors"):
+            cols = [int(c) & 0xFFFFFF for c in entry["colors"]][: len(dev.colors)]
+            cols += [0] * (len(dev.colors) - len(cols))
+            percent = entry.get("dim", 100)
+            if base_colors is not None:
+                base_colors[dev.index] = cols
+            if dim is not None:
+                dim[dev.index] = percent
+            if mode.color_mode == MODE_COLORS_PER_LED:
+                client.update_leds(dev, dimmed(cols, percent))
 
 
-def run_headless_effect(client: LocalBackend, snap: dict) -> int:
-    """Keep a typing effect and / or an animation running without a window (used by 'apply at login')."""
-    fx = snap.get("app_effect") or None
-    anim = snap.get("animation") or {}
-    anim_kind = anim.get("kind") if anim.get("kind") in animations.NAMES else None
-    entries = {e["name"]: e for e in snap.get("devices", [])}
+def apply_as_they_come(client: LocalBackend, snap: dict, patience: float):
+    """Apply a look, and again to devices of it that turn up within `patience` seconds: right after login a mouse
+    may still be asleep and the network not up yet."""
+    wanted = {e.get("name") for e in snap.get("devices") or []}
+    done: List[Device] = []
+    deadline = time.monotonic() + patience
+    while True:
+        new = [d for d in client.devices if not any(d is x for x in done)]
+        apply_snapshot(client, snap, devices=new)
+        done += new
+        missing = wanted - {d.name for d in client.devices}
+        if not missing or time.monotonic() >= deadline:
+            if missing:
+                log.info("not found: %s", ", ".join(sorted(str(n) for n in missing)))
+            return
+        time.sleep(1.0)
+        if client.poll_notifications() or client.last_error:
+            client.refresh(only_changed=True)
 
-    def base_of(d: Device) -> List[int]:
-        entry = entries.get(d.name)
-        return list(entry["colors"]) if entry and entry.get("colors") else list(d.colors)
 
-    if DEVICE_LOCK is not None:
-        DEVICE_LOCK.note("effect")  # this goes on until something ends it: the program proper may take over
-    engine = listener = fx_dev = None
-    fps = 24
-    if fx:
-        fx_dev = next((d for d in client.devices if d.name == fx.get("device")), None)
-    if fx_dev:
-        pos = effect_positions(fx_dev)
-        name_to_led = {(n[5:] if n.startswith("Key: ") else n): i for i, n in enumerate(fx_dev.led_names)}
-        settings = EffectSettings.from_dict(fx)
-        fps = settings.fps
-        r, g, b = u32_to_rgb(int(fx.get("active_color", 0x00B4FF)))
-        engine = EffectEngine(pos, name_to_led, lambda: (r, g, b))
-        engine.settings = settings
-        engine.background = base_of(fx_dev)
-        listener = KeyListener(find_keyboard_events(fx_dev.name), engine.key_pressed)
-        listener.start()
-    if not engine and not anim_kind:
-        return 0
-    targets = []  # (device, xs, ys, base, dim) for the animation
-    if anim_kind:
-        skip = set(anim.get("skip") or [])
-        for d in client.devices:
-            if not d.led_names or d.name in skip or d.current_mode.color_mode != MODE_COLORS_PER_LED:
+class HeadlessEffect:
+    """A typing effect and / or an animation without a window (used by 'apply at login')."""
+
+    def __init__(self, client: LocalBackend, snap: dict):
+        self.client, self.snap = client, snap
+        self.fx = snap.get("app_effect") or None
+        self.anim = snap.get("animation") or {}
+        kind = self.anim.get("kind")
+        self.kind = kind if kind in animations.NAMES else None
+        self.entries = {e.get("name"): e for e in snap.get("devices") or []}
+        self.palette = [int(c) & 0xFFFFFF for c in (self.anim.get("palette") or [])][:6] or None
+        self.speed = max(1, min(100, int(self.anim.get("speed", 50))))
+        self.engine = self.listener = self.fx_dev = None
+        self.targets: List[tuple] = []  # (device, xs, ys, base, dim) for the animation
+        self.fps = 24
+        self._last: Optional[List[int]] = None
+
+    def _base(self, d: Device) -> List[int]:
+        colors = (self.entries.get(d.name) or {}).get("colors")
+        return list(colors) if colors and len(colors) == len(d.colors) else list(d.colors)
+
+    def _dim(self, d: Device) -> int:
+        return (self.entries.get(d.name) or {}).get("dim", 100)
+
+    def _go_live(self, d: Device) -> bool:
+        """Into the mode that shows a color per key as it is sent (and does not store it)."""
+        modes = [m for m in d.modes if m.color_mode == MODE_COLORS_PER_LED]
+        live = next((m for m in modes if m.name.lower() == "direct"), modes[0] if modes else None)
+        if live is not None and d.current_mode is not live:
+            self.client.update_mode(d, live)
+        return live is not None
+
+    def setup(self):
+        """Find the devices to play on. Again after every scan."""
+        client = self.client
+        if self.fx:
+            d = next((d for d in client.devices if d.name == self.fx.get("device")), None)
+            if d is not None and d is not self.fx_dev and self._go_live(d):
+                self.fx_dev, self._last = d, None
+                name_to_led = {(n[5:] if n.startswith("Key: ") else n): i for i, n in enumerate(d.led_names)}
+                settings = EffectSettings.from_dict(self.fx)
+                self.fps = settings.fps
+                rgb = u32_to_rgb(int(self.fx.get("active_color", 0x00B4FF)))
+                self.engine = EffectEngine(effect_positions(d), name_to_led, lambda: rgb)
+                self.engine.settings = settings
+                self.engine.set_background(dimmed(self._base(d), self._dim(d)))
+                if self.listener is None:
+                    self.listener = KeyListener(
+                        find_keyboard_events(d.name),
+                        lambda key: self.engine.key_pressed(key),
+                        lambda: find_keyboard_events(d.name),
+                    )
+                    self.listener.start()
+        self.targets = []
+        skip = set(self.anim.get("skip") or [])
+        for d in client.devices if self.kind else ():
+            drv, base = client.driver_for(d), self._base(d)
+            if not d.led_names or d.name in skip:
                 continue
-            drv = client.driver_for(d)
-            base = base_of(d)
-            if getattr(drv, "keeps_state", False) and not any(base):
+            if getattr(drv, "keeps_state", False):
+                if d.current_mode.color_mode != MODE_COLORS_PER_LED or not any(base):
+                    continue
+            elif not self._go_live(d):
                 continue
             centres = effect_positions(d)
             xs, ys = animations.normalise([centres.get(i, (0.0, 0.0)) for i in range(len(d.colors))])
             if getattr(drv, "slow_colors", False):
                 xs, ys = [0.5] * len(xs), [0.5] * len(ys)
-            targets.append((d, xs, ys, base, entries.get(d.name, {}).get("dim", 100) / 100.0))
-    palette = [int(c) & 0xFFFFFF for c in (anim.get("palette") or [])][:6] or None
-    speed = int(anim.get("speed", 50))
-    last = None
-    period = 1.0 / max(10, fps)
-    t0 = time.monotonic()
-    try:
-        while True:
-            t = time.monotonic()
-            for d, xs, ys, base, f in targets:
-                frame = animations.render(anim_kind, t - t0, xs, ys, base, speed, palette)
-                if f < 0.999:
-                    frame = [rgb_to_u32(*(int(x * f + 0.5) for x in u32_to_rgb(c))) for c in frame]
-                if engine and d is fx_dev:
-                    engine.background = frame
-                    if engine.busy:
-                        continue
-                    last = None
-                client.update_leds(d, frame)
-            if engine:
-                frame = engine.tick(t)
-                if frame is not None and frame != last:
-                    last = frame
-                    client.update_leds(fx_dev, frame)
-            time.sleep(max(0.0, period - (time.monotonic() - t)))
-    except (KeyboardInterrupt, DeviceError):
-        if listener:
-            listener.stop()
+            self.targets.append((d, xs, ys, base, self._dim(d)))
+
+    def must_stay(self) -> bool:
+        """Is there anything that ends when this process does? Besides effects, that is the plain look on devices
+        that take their lights back as soon as nobody holds them."""
+        if self.engine or self.kind:
+            return True
+        for d in self.client.devices:
+            drv = self.client.driver_for(d)
+            if d.name not in self.entries or getattr(drv, "keeps_state", False):
+                continue
+            if getattr(drv, "resets_on_close", False):
+                return True
+            held = callable(getattr(drv, "keepalive", None)) and getattr(drv, "needs_keepalive", True)
+            if held and d.current_mode.color_mode == MODE_COLORS_PER_LED:
+                return True
+        return False
+
+    def frame(self, t: float):
+        signal = audio.levels() if self.kind in animations.NEEDS_AUDIO else None
+        for d, xs, ys, base, dim in self.targets:
+            picture = animations.render(self.kind, t, xs, ys, base, self.speed, self.palette, signal)
+            picture = dimmed(picture, dim)
+            if self.engine and d is self.fx_dev:
+                self.engine.set_background(picture)
+            else:
+                self.client.update_leds(d, picture, passing=True)
+        if self.engine:
+            picture = self.engine.tick()
+            if picture is not None and picture != self._last:
+                self._last = picture
+                self.client.update_leds(self.fx_dev, picture)
+
+    def run(self, stop: Optional[threading.Event] = None) -> int:
+        self.setup()
+        if not self.must_stay():
+            return 0
+        if DEVICE_LOCK is not None:
+            DEVICE_LOCK.note("effect")  # this goes on until something ends it: the program proper may take over
+        if self.kind in animations.NEEDS_AUDIO:
+            audio.start()
+        stop = stop or threading.Event()
+        found = threading.Event()  # a scan has finished: the devices may be other ones now
+
+        def look_out():
+            while not stop.wait(3.0):
+                try:
+                    if self.client.poll_notifications():
+                        self.client.refresh(only_changed=True)
+                        found.set()
+                except Exception:  # noqa: BLE001 - keep playing on what is there
+                    log.exception("looking for devices failed")
+
+        threading.Thread(target=look_out, name="rgbdeck-look-out", daemon=True).start()
+        t0 = time.monotonic()
+        try:
+            while not stop.is_set():
+                t = time.monotonic()
+                if found.is_set():
+                    found.clear()
+                    back = [d for d in self.client.devices if self.client.needs_look(d)]
+                    fresh = [d for d in self.client.devices if not self.client.was_written(d)]
+                    apply_snapshot(self.client, self.snap, devices=back + fresh)
+                    self.setup()
+                if not self.engine and not self.kind:
+                    stop.wait(1.0)
+                    continue
+                self.frame(t - t0)
+                stop.wait(max(0.0, 1.0 / max(10, self.fps) - (time.monotonic() - t)))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            audio.stop()
+            if self.listener:
+                self.listener.stop()
         return 0
 
 
@@ -4869,6 +5282,7 @@ def selftest() -> int:
     from rgbdeck.hw import govee_ble
 
     log.info("selftest: Bluetooth support: %s", govee_ble.available())
+    log.info("selftest: sound for the music animations: %s", audio.available()[1] or "ok")
     ble_wrong: List[str] = []
     if govee_ble._helper_mode() and govee_ble.available():  # Windows: the radio lives in a helper process
         ble_wrong = govee_ble.helper_selftest()
@@ -4882,7 +5296,7 @@ def selftest() -> int:
 
 def main(argv: List[str]) -> int:
     if "--apply" in argv:
-        name = argv[argv.index("--apply") + 1]
+        name = "".join(argv[argv.index("--apply") + 1 :][:1])
         presets = load_json(PRESETS_FILE, {})
         if name not in presets:
             print(f"no preset named {name!r}", file=sys.stderr)
@@ -4898,13 +5312,14 @@ def main(argv: List[str]) -> int:
             return 0 if handed.startswith("applied") else 1
         setup_logging("--verbose" in argv or "-v" in argv)
         log.info("RGB Deck %s applying preset %r without a window", __version__, name)
+        began = time.monotonic()
         qt_core = QCoreApplication.instance() or QCoreApplication(argv[:1])  # Bluetooth lights need one
         c = LocalBackend()
         c.connect()
         snap = presets[name]
-        apply_snapshot(c, snap)
-        if snap.get("app_effect") or (snap.get("animation") or {}).get("kind"):
-            return run_headless_effect(c, snap)
+        # together with the scan this stays below APPLY_GRACE, after which a waiting window takes over
+        apply_as_they_come(c, snap, max(0.0, APPLY_GRACE - 6.0 - (time.monotonic() - began)))
+        HeadlessEffect(c, snap).run()  # returns at once if there is nothing to keep going
         c.shutdown()
         del qt_core
         lock.release()

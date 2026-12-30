@@ -268,7 +268,7 @@ ANSI_104 += [
     ("# (ISO)", 12.75, 3.5, 1.0, 1.0),
     ("\\ (ISO)", 1.25, 4.5, 1.0, 1.0),
     ("Yen (JIS)", 13.0, 1.5, 1.0, 1.0),
-    ("Ro (JIS)", 11.25, 4.5, 1.0, 1.0),
+    ("Ro (JIS)", 12.25, 4.5, 1.0, 1.0),
 ]
 ANSI_104 += _row(
     5.5,
@@ -291,6 +291,14 @@ ANSI_104 += _row(
         "Number Pad .",
     ],
 )
+
+# Keys only some layouts have sit where another key is longer on the ANSI board: (that key, its x, its width) then.
+MAKES_ROOM = {
+    "\\ (ISO)": ("Left Shift", 0.0, 1.25),
+    "# (ISO)": ("Enter", 13.75, 1.25),
+    "Yen (JIS)": ("Backspace", 14.0, 1.0),
+    "Ro (JIS)": ("Right Shift", 13.25, 1.75),
+}
 
 ALIASES = {
     "Right Windows": "Right Fn",  # boards with an Fn key where the right Win key would be (G513, G512, G810)
@@ -323,7 +331,9 @@ def build_keyboard_geometry(dev: Device) -> Optional[List[KeyGeom]]:
         by_name.setdefault(ALIASES.get(k, k), i)
     geoms: List[KeyGeom] = []
     used = set()
+    shorter = {key: (x, w) for extra, (key, x, w) in MAKES_ROOM.items() if extra in by_name}
     for name, x, y, w, h in ANSI_104:
+        x, w = shorter.get(name, (x, w))
         if name in by_name and by_name[name] not in used:
             led = by_name[name]
             used.add(led)

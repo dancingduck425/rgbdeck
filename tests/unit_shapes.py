@@ -7,7 +7,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from rgbdeck import device_shapes  # noqa: E402
-from rgbdeck.keyboard_layout import build_geometry, effect_positions  # noqa: E402
+from rgbdeck.keyboard_layout import ANSI_104, build_geometry, effect_positions  # noqa: E402
 from rgbdeck.models import Device, Zone  # noqa: E402
 
 fails = []
@@ -74,6 +74,16 @@ check(wheel.y < logo.y, "the wheel sits in front of the logo")
 check(all(by_led[i].x < wheel.x for i in (2, 3, 4)) and all(by_led[i].x > wheel.x for i in (5, 6, 7)), "left and right")
 check(by_led[2].y < by_led[3].y < by_led[4].y, "top, mid, bottom in that order")
 check(by_led[2].label == "top" and by_led[5].label == "top", "side lights are labelled without the side")
+
+# keyboards with the extra ISO or JIS keys: those take room from a longer neighbour instead of lying on top of it
+us = [n for n in (k[0] for k in ANSI_104) if "(ISO)" not in n and "(JIS)" not in n and "Indicator" not in n]
+for what, extra in (("US", ()), ("ISO", ("\\ (ISO)", "# (ISO)")), ("JIS", ("Yen (JIS)", "Ro (JIS)"))):
+    names = [f"Key: {n}" for n in (*us, *extra)]
+    zone = Zone(0, "Keyboard", MATRIX, len(names), len(names), len(names), None, 0)
+    d = Device(0, "Keyboard", "Keyboard", "", "", "", "", "", 0, [], [zone], names, [0] * len(names))
+    layout = build_geometry(d)
+    check(layout.kind == "keyboard", f"{what} keyboard: drawn as a keyboard")
+    sound(layout, d, f"{what} keyboard")
 
 # light strips
 d = dev("LED Strip", [("Segments", LINEAR, 15)])

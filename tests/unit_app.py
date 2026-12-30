@@ -403,6 +403,7 @@ check(
 quits = []
 w._quit = lambda: quits.append(1)
 updater.apply = lambda release, kind, progress=None, relaunch=None: (progress("Downloading", 50), ["relaunch-me"])[1]
+began = time.monotonic()
 dlg._update_now()
 for _ in range(300):
     app.processEvents()
@@ -411,7 +412,8 @@ for _ in range(300):
         break
 check(
     quits == [1] and app_mod.RESTART_COMMAND == ["relaunch-me"],
-    "a finished update closes the app and hands over the restart command",
+    f"a finished update closes the app and hands over the restart command ({quits}, {app_mod.RESTART_COMMAND}, "
+    f"{dlg.status.text()!r}, {time.monotonic() - began:.1f} s)",
 )
 app_mod.RESTART_COMMAND = []
 del w._quit

@@ -44,13 +44,16 @@ def _hwmon_temp(chips, root: str = HWMON) -> Optional[float]:
             with open(os.path.join(d, "name")) as f:
                 if f.read().strip() not in chips:
                     continue
-            for path in glob.glob(os.path.join(d, "temp*_input")):
+        except OSError:
+            continue
+        for path in glob.glob(os.path.join(d, "temp*_input")):
+            try:
                 with open(path) as f:
                     v = int(f.read().strip()) / 1000.0
-                if 0.0 < v < 150.0 and (best is None or v > best):
-                    best = v
-        except (OSError, ValueError):
-            continue
+            except (OSError, ValueError):
+                continue  # some boards have inputs that cannot be read; the others still count
+            if 0.0 < v < 150.0 and (best is None or v > best):
+                best = v
     return best
 
 

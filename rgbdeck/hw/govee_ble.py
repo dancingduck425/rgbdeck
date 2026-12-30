@@ -61,6 +61,7 @@ POLL_INTERVAL = 2.0  # state query on an idle connection (also keeps the light f
 RETRY_DELAYS = (0.8, 2.5, 6.0)  # further connection attempts before a light counts as out of reach
 MAX_SILENT = 6  # unanswered packets in a row: the connection is dead, whatever the radio says
 ADVERT_FRESH = 60.0
+STEADY = 60.0  # a connection that held this long was a good one
 SCAN_GRACE = 10.0  # a scan that has not reported its end this long after it should have counts as over
 HELPER_SILENCE = 20.0  # the helper reports in every two seconds; this long without a word and it is replaced
 HELPER_CRASHES = 3  # helpers lost in a row before Bluetooth is left alone until the program is restarted
@@ -89,6 +90,7 @@ class Link:
         self._queue: Deque[bytes] = deque()
         self._handed = 0
         self._done = 0
+        self._losses = 0  # times the connection went away
 
     def send(self, packets: List[bytes], wait: bool = True) -> bool:
         """Deliver packets in order, one at a time. Blocks until the light answered each (or stopped
@@ -99,7 +101,7 @@ class Link:
                 return False
             self._queue.extend(bytes(p) for p in packets)
             self._handed += len(packets)
-            target = self._handed
+            target, losses = self._handed, self._losses
         radio.nudge(self.key)
         if not wait:
             return True
@@ -110,7 +112,7 @@ class Link:
                 if left <= 0:
                     return False
                 _cv.wait(left)
-            return self._done >= target
+            return self._done >= target and self._losses == losses
 
     def ask(self, packet: bytes) -> Optional[bytes]:
         """Send a query (aa ..) and return the light's 20-byte answer."""
@@ -132,6 +134,7 @@ _scan = {"running": False, "started": 0.0, "finished": 0.0, "error": ""}
 _qt = None  # False: QtBluetooth is not usable here
 _notify: Optional[Callable[..., None]] = None  # set in the helper process: tells the main program what happened
 _helper = {"crashes": 0, "retry_at": 0.0, "disabled": ""}
+_fault_file = None  # helper process: where a crash trace goes
 _zombies: list = []  # radio threads that did not end in time: kept referenced, never killed
 
 
@@ -143,6 +146,15 @@ def checksum(body: bytes) -> bytes:
         x ^= b
     raw.append(x)
     return bytes(raw)
+
+
+def _watchdog(limit: float = 120.0):
+    """Helper process only: end it if nobody calls this again within `limit` seconds. faulthandler's timer is a
+    plain system thread, so it also works while a Bluetooth call hangs with Python's lock held."""
+    if _notify is not None and _fault_file is not None:
+        import faulthandler
+
+        faulthandler.dump_traceback_later(limit, exit=True, file=_fault_file)
 
 
 def _tell(ev: str, **fields):
@@ -343,7 +355,7 @@ def _make_radio():
             ctl.errorOccurred.connect(lambda err: self._lost(link, rt, f"error {err}"))
             ctl.disconnected.connect(lambda: self._lost(link, rt, "disconnected"))
             # a light that is out of range may leave the attempt hanging for half a minute
-            QTimer.singleShot(8000, lambda: None if rt["svc"] is not None else self._lost(link, rt, "timeout"))
+            QTimer.singleShot(8000, lambda: None if rt["wr"] is not None else self._lost(link, rt, "timeout"))
             ctl.connectToDevice()
 
         def _services(self, link: Link, rt: dict):
@@ -373,13 +385,15 @@ def _make_radio():
                 desc = svc.characteristic(Uuid(QUuid(uuid))).descriptor(cccd)
                 if desc.isValid():
                     svc.writeDescriptor(desc, QByteArray(b"\x01\x00"))
+            self._write(rt, checksum(b"\xaa\x01"), counts=False)  # it counts as connected once it has answered
+
+        def _up(self, link: Link, rt: dict):
             log.info("Bluetooth: connected to %s", link.name)
-            rt["attempt"] = 0
+            rt["ready_at"] = time.monotonic()
             with _cv:
                 link.state = "ready"
                 _cv.notify_all()
             _tell("link", key=link.key, state="ready")
-            self._pump(link.key)
 
         def _lost(self, link: Link, rt: dict, why: str):
             if rt["dead"]:
@@ -394,11 +408,13 @@ def _make_radio():
             except RuntimeError:
                 pass
             ctl.deleteLater()
-            was_ready = link.state == "ready"
-            attempt = 0 if was_ready else rt["attempt"] + 1
+            # a connection that held for a while starts afresh; one that breaks at once counts as another failure
+            steady = "ready_at" in rt and time.monotonic() - rt["ready_at"] >= STEADY
+            attempt = 0 if steady else rt["attempt"] + 1
             with _cv:
                 link._queue.clear()
                 link._done = link._handed
+                link._losses += 1
                 current = _links.get(link.key) is link
                 retry = current and not self._stopped and attempt <= len(RETRY_DELAYS)
                 if retry:
@@ -460,6 +476,8 @@ def _make_radio():
         def _notified(self, link: Link, rt: dict, data: bytes):
             if len(data) < 3 or rt["dead"]:
                 return
+            if "ready_at" not in rt:
+                self._up(link, rt)
             with _cv:
                 _absorb(link, data, time.monotonic())
             if data[0] == 0xAA:
@@ -486,6 +504,7 @@ def _make_radio():
             self._ticks += 1
             if self._ticks % 4 == 0:
                 _tell("tick")
+                _watchdog()
             now = time.monotonic()
             for key, rt in list(self._rt.items()):
                 link = _links.get(key)
@@ -659,6 +678,7 @@ class _RemoteRadio:
                     if state != "ready":  # whatever was on its way is lost: nobody waits for it any longer
                         link._queue.clear()
                         link._done = link._handed
+                        link._losses += 1
                     link.state = "gone" if state == "gone" else str(state)
                     if state == "gone":
                         del _links[key]
@@ -730,6 +750,7 @@ class _RemoteRadio:
                     link.state = "gone"
                     link._queue.clear()
                     link._done = link._handed
+                    link._losses += 1
                 _links.clear()
                 _scan["running"], _scan["finished"] = False, now
                 if not expected:
@@ -806,7 +827,7 @@ def _spawn_helper() -> Optional[_RemoteRadio]:
 
 def helper_main() -> int:
     """The helper process: holds the radio, takes requests on standard input, reports on standard output."""
-    global _notify
+    global _notify, _fault_file
     import faulthandler
 
     fault_file = None
@@ -842,7 +863,8 @@ def helper_main() -> int:
     log.addHandler(_Forward())
     log.setLevel(logging.INFO)
     log.propagate = False
-    _notify = tell
+    _notify, _fault_file = tell, fault_file
+    _watchdog()
     qt = _load_qt()
     if not qt:
         tell("fatal", error="this build has no Bluetooth support")
@@ -948,11 +970,20 @@ def helper_selftest() -> List[str]:
 _start_lock = threading.Lock()
 
 
+def _adapter() -> bool:
+    try:
+        return any(n.startswith("hci") for n in os.listdir("/sys/class/bluetooth"))
+    except OSError:
+        return False
+
+
 def available() -> bool:
     """Can this process use Bluetooth at all? In this process that takes QtBluetooth and a Qt application
     object; with the helper it only takes a helper that has not given up."""
     if _helper_mode():
         return not os.environ.get("RGBDECK_NO_BLUETOOTH") and not _helper["disabled"]
+    if sys.platform.startswith("linux") and _notify is None and not _adapter():
+        return False  # nothing to ask, and asking BlueZ can stall the whole program (see _adapter)
     qt = _load_qt()
     return bool(qt) and qt[0].QCoreApplication.instance() is not None
 

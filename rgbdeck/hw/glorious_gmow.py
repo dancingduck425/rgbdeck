@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import List, Optional, Tuple
 
@@ -23,6 +24,8 @@ from rgbdeck.models import (
 )
 from rgbdeck.hw.hidraw import HidDevice, enumerate_hid
 
+log = logging.getLogger("rgbdeck.glorious")
+
 VID = 0x258A
 PIDS = {
     0x2011: ("Glorious Model O Wireless", True),
@@ -37,16 +40,17 @@ M_OFF, M_RAINBOW, M_CYCLE, M_CBREATH, M_STATIC, M_BREATH, M_TAIL, M_RAVE, M_WAVE
 SPEED1 = (0x14, 0x0B, 0x01)  # min, mid, max  (lower byte = faster)
 SPEED2 = (0xC8, 0x6E, 0x0A)
 BRIGHT = (0x00, 0x7F, 0xFF)
+VENDOR_PAGE = b"\x06\xff\xff"  # usage page 0xFFFF: the collection the lighting settings live on
 
 
 class GloriousMouse:
-    def __init__(self, path: str, pid: int, name: str, cable: bool):
+    def __init__(self, path: str, pid: int, name: str, cable: bool, may_sleep: bool = False):
         self.hid = HidDevice(path)
         self.cable = cable
         self.version = self._firmware_version()
-        if not self.version:
+        if not self.version and not may_sleep:
             self.hid.close()
-            raise DeviceError("not the vendor interface")
+            raise DeviceError("not the vendor interface, or the mouse is asleep")
         self.device = self._build(name, path)
 
     def _firmware_version(self) -> str:
@@ -235,9 +239,9 @@ class GloriousMouse:
             r = self.hid.get_feature(0, PKT)
         except DeviceError:
             return None
-        if r[6] != 0x83:
-            return None
-        return max(1, r[8]), self.cable
+        if r[6] != 0x83 or not 0 < r[8] <= 100:
+            return None  # a sleeping mouse answers with zeros: that is "don't know", not an empty battery
+        return r[8], self.cable
 
     def set_mode(self, mode: Mode, save: bool = False):
         # Lighting is stored PER ONBOARD PROFILE (byte 7 = profile 1..3) and the mouse shows its
@@ -300,12 +304,23 @@ def probe() -> List[GloriousMouse]:
     infos = [i for i in enumerate_hid(VID) if i.pid in PIDS]
     # The lighting config lives on the vendor-defined collection (usage page 0xFFFF, the tiny
     # descriptor). Other interfaces also answer the firmware query, so prefer by descriptor.
-    infos.sort(key=lambda i: (b"\x06\xff\xff" not in i.descriptor, len(i.descriptor)))
+    infos.sort(key=lambda i: (VENDOR_PAGE not in i.descriptor, len(i.descriptor)))
     for info in infos:
         name, cable = PIDS[info.pid]
         try:
             found.append(GloriousMouse(info.path, info.pid, info.name or name, cable))
-            break
-        except DeviceError:
+            return found
+        except DeviceError as e:
+            log.debug("%s: %s", info.path, e)
+    # Nobody answered. A mouse that has gone to sleep says nothing, but its receiver is there: list it all the same.
+    for info in infos:
+        name, cable = PIDS[info.pid]
+        if VENDOR_PAGE not in info.descriptor:
             continue
+        try:
+            found.append(GloriousMouse(info.path, info.pid, info.name or name, cable, may_sleep=True))
+            log.info("%s does not answer (asleep or switched off); listed anyway", info.name or name)
+            break
+        except DeviceError as e:
+            log.info("skipping %s: %s", info.path, e)
     return found

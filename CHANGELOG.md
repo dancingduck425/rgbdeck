@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.14.0 — 2026-12-30
+
+The whole program was gone through file by file, and the parts that talk to devices and keep the window running were
+rebuilt. Nothing about your presets or settings changes.
+
+**The window and your colors**
+
+- **One slow or broken device no longer holds up the others.** Each device has its own line now. Before, a device that
+  took half a second to answer made every other one wait, and a hanging one stopped them all.
+- **A device that drops out comes back by itself, with its look.** It is looked for again after 2, 10, 30 seconds and so
+  on, and only that device: the others are left alone, where every hiccup used to search for all of them again.
+- **Fixed:** painting could stop working altogether after a device was unplugged; painting changed presets that were
+  already saved; a dimmed device jumped to full brightness when a typing effect stopped; a device stayed dark after a
+  search while the screen was locked; a color and an effect sent right after each other could arrive in the wrong order.
+- **Quit always quits**, also when the window could not be drawn or a device hangs at that moment.
+- Files that get damaged (a power cut, a full disk) are set aside instead of overwritten, so presets are not lost.
+- The window fits small screens: 1100 x 640 is enough, where it used to need 1410 x 705 and hung over the edge of a
+  1366 x 768 or a scaled 1080p laptop. Many devices or presets scroll sideways. Presets sort as 1, 2, 10.
+
+**Room lights**
+
+- **A light you switch off by phone stays off** while an animation or a typing effect runs, and one you dimmed stays
+  dim. Before, the next key press switched it on again. Picking a color in RGB Deck still switches it on.
+- **No more phantom "Govee light" at an old address.** When the router gave a light a new address, the old one stayed in
+  the list as a second light that did nothing.
+
+**Automations**
+
+- Lights go off *before* the PC sleeps, not when it wakes up. Nothing in there makes the window wait any more, and
+  notification flashes keep working after the message bus restarts.
+
+**Mice and keyboards**
+
+- **A wireless mouse that is asleep stays in the list** (Glorious, Logitech, SteelSeries, Razer) and gets its look when it
+  wakes up. It used to be missing if it slept while RGB Deck started, or slowed everything down while it was silent.
+- Logitech G-series keyboards: a keyboard that does not answer costs under two seconds, not seven. Mice: the brightness
+  the mouse dims itself to and its sleep timer are put back as they were.
+- SteelSeries: Apex boards without a number pad no longer show one; Rival 3 Breathing was sent with brightness 0;
+  Rival 5 Rainbow and Aerox start-up fixed; Arctis Nova 3 is no longer written to dozens of times a second.
+- HyperX on Windows: Alloy Origins, Origins 60 / 65, Elite 2, Pulsefire Haste and the XL mat are looked for where Windows
+  has them; they could not be found before.
+- ASUS graphics cards: picking an effect while colors were still being sent could undo the effect.
+- ISO and JIS keyboards: the extra keys next to Shift, Enter and Backspace can be clicked.
+
+**Windows**
+
+- **The music animations work in the downloaded program.** The part that listens to the sound output was missing from it.
+
+**Updating**
+
+- `git pull` never waits for a password nobody can type, and says so when it brought no new version.
+
+Tested: 28 test files on Linux, and with the Windows build through Wine (26 of them: Wine has no Bluetooth, and does not
+report a refused network packet); the packaged Windows program started, started twice, frozen and quit; everything above
+that concerns them on a real G513, Glorious Model O Wireless and ASUS Aura mainboard. The other devices are tested
+against simulated ones only, as before.
+
 ## 1.13.0 — 2026-11-23
 
 - **ASUS ROG mice on the SpeedNova 8K receiver** (experimental): the ROG Harpe II Ace and Harpe II Extreme

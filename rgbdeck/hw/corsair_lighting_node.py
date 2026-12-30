@@ -245,7 +245,8 @@ class CorsairLightingNode:
 
     # ---- colors -----------------------------------------------------------------------------
     def set_colors(self, colors: List[int]):
-        colors = (list(colors) + [0] * len(self.device.colors))[: len(self.device.colors)]
+        n = sum(self.counts)  # not len(device.colors): the window may have put a shorter list there
+        colors = (list(colors) + [0] * n)[:n]
         for z in self.device.zones:
             self._set_channel_leds(z.index, colors[z.start_idx : z.start_idx + z.leds_count])
         self.device.colors = colors

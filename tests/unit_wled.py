@@ -175,6 +175,9 @@ wled.HTTP_PORT = fake.http.server_address[1]
 client.refresh()
 fake.stop()
 wled._refresh(search=False)
+check(not client.poll_notifications(), "one missed answer is not an absence")
+wled._refresh(search=False)
+wled._refresh(search=False)
 check(client.poll_notifications(), "a controller that went away triggers a rescan")
 check(
     wled.status_report() == [{"name": "WLED controller", "ip": "127.0.0.1", "state": "silent"}],

@@ -5,23 +5,27 @@ Local hardware backend.
 
 - Native drivers (rgbdeck.hw.*) talk straight to /dev/hidraw. Each exposes probe() -> [driver],
   where a driver has .device, set_colors(), set_mode(), optional read_colors()/battery(), close().
-- All writes go through one worker thread, coalesced per (device, kind), so the UI never blocks.
+- Every device has an I/O thread of its own (a "lane"; devices behind one USB receiver share one). Writes are
+  coalesced per (device, kind) there, so neither the window nor any other device ever waits for a slow one.
+- A rescan caused by something being plugged in, going away or not answering touches only the drivers it
+  concerns; every other device keeps running through it.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import sys
 import threading
 import time
 import traceback
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, List, Optional, Tuple
 
 import importlib
 import pkgutil
 
-from rgbdeck.models import Device, DeviceError, Mode
+from rgbdeck.models import Device, DeviceError, DeviceGone, Mode
 from rgbdeck.hw import hidraw
 import rgbdeck.hw as hw_pkg
 
@@ -35,6 +39,12 @@ KEEPALIVE_INTERVAL = 5.0
 # hangs (a device that never answers, a radio that never comes back) cannot hide every other device.
 PROBE_LIMIT = 10.0
 LATE_PROBE_LIMIT = 20.0  # network / Bluetooth lights wait for answers on purpose
+# A device that is gone, or fails this often in a row, is looked for again; if that does not help, less and less
+# often (seconds between two rescans on its account). It counts as well again after TROUBLE_FORGOTTEN seconds.
+FAILS_BEFORE_RESCAN = 3
+TROUBLE_WAIT = (2.0, 10.0, 30.0, 120.0, 300.0)
+TROUBLE_FORGOTTEN = 60.0
+LOG_AGAIN = 60.0  # the same complaint of the same device is logged at most this often
 # pkgutil can't list a PyInstaller bundle; this is the fallback (keep in sync with rgbdeck/hw/).
 FROZEN_DRIVER_MODULES = (
     "logitech_hidpp",
@@ -86,137 +96,239 @@ class _Cancelled(Exception):
     """The program is closing: stop looking for devices."""
 
 
-class LocalBackend:
-    def __init__(self):
-        self.devices: List[Device] = []
-        self._drivers: Dict[int, object] = {}
-        self._seen: set = set()
-        self._net_mods: list = []  # driver modules with their own presence check (network lights)
-        self.last_error = ""
-        self._io_lock = threading.Lock()
-        self._cv = threading.Condition()
-        self._jobs: "OrderedDict[Tuple[int, str], tuple]" = OrderedDict()
-        self._busy = False
-        self._errors: List[str] = []
-        self._last_touch: Dict[int, float] = {}  # driver id -> last write/keepalive time
-        self._stop = False
-        self._cancel = False  # set by shutdown(): a scan in progress ends at the next opportunity
-        self._scan_lock = threading.Lock()  # one refresh() at a time
-        self._stuck: Dict[str, threading.Thread] = {}  # driver name -> probe that ran out of time, still running
-        self._late_news = False  # an overdue probe came back with devices: worth one more scan
-        self._late_retried: set = set()
-        self._written: set = set()  # (name, location) of devices this session has sent something to
-        self._worker = threading.Thread(target=self._run, name="rgbdeck-io", daemon=True)
-        self._worker.start()
+class _Trouble:
+    """How a device has been failing lately (see LocalBackend._failed)."""
 
-    # ---- worker ---------------------------------------------------------------------
+    def __init__(self):
+        self.fails = 0
+        self.wants_scan = False
+        self.scans = 0  # rescans already made on its account
+        self.not_before = 0.0
+        self.last = 0.0
+
+
+class _Lane:
+    """The I/O thread of one device, or of several that share one USB handle.
+
+    Only this thread talks to the drivers in it, closing them included. A driver that hangs therefore holds up
+    nothing but its own lane; whenever it comes back, the lane closes it and ends."""
+
+    def __init__(self, name: str, failed: Callable, worked: Callable):
+        self.name = name
+        self.drivers: list = []
+        self._failed, self._worked = failed, worked
+        self._cv = threading.Condition()
+        self._jobs: "OrderedDict[tuple, Callable]" = OrderedDict()
+        self._touch: Dict[int, float] = {}  # position in drivers -> last write / keepalive
+        self._busy = False
+        self._ending = False
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self):
+        with self._cv:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name=f"rgbdeck-io-{self.name}", daemon=True)
+                self._thread.start()
+
+    def put(self, key: tuple, job: Callable):
+        """Queue a job; one still waiting under the same key is replaced (only the newest state matters).
+        It keeps its place in the queue, so devices in one lane take turns, unless something else for the same
+        device came after it: a mode and the colors on top of it must arrive in the order they were asked for."""
+        with self._cv:
+            if self._ending:
+                return
+            if key in self._jobs:
+                keys = list(self._jobs)
+                if any(k[0] == key[0] for k in keys[keys.index(key) + 1 :]):
+                    del self._jobs[key]
+            self._jobs[key] = job
+            self._cv.notify_all()
+
+    def call(self, fn: Callable, timeout: float):
+        """Run fn on this lane and return its result. DeviceError if its turn does not come in time."""
+        box: dict = {}
+        done = threading.Event()
+        lock = threading.Lock()
+
+        def job():
+            with lock:
+                if box.get("late"):
+                    return
+                box["begun"] = True
+            try:
+                box["result"] = fn()
+            except BaseException as e:  # noqa: BLE001 - handed to the caller
+                box["error"] = e
+            done.set()
+
+        self.put((None, object()), job)
+        deadline = time.monotonic() + timeout
+        while not done.wait(0.05):
+            with lock:
+                if not box.get("begun") and (self._ending or time.monotonic() >= deadline):
+                    box["late"] = True
+            if box.get("late") or time.monotonic() >= deadline:
+                raise DeviceError(f"{self.name} is busy")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def wait_idle(self, deadline: float) -> bool:
+        with self._cv:
+            while self._jobs or self._busy:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cv.wait(left)
+        return True
+
+    def finish(self):
+        """Drop what is queued, close the drivers, end. Returns at once; see join()."""
+        with self._cv:
+            self._ending = True
+            self._jobs.clear()
+            self._cv.notify_all()
+        self.start()  # a lane that never ran still has drivers to close
+
+    def join(self, deadline: float) -> bool:
+        t = self._thread
+        if t is None or t is threading.current_thread():
+            return True
+        t.join(max(0.0, deadline - time.monotonic()))
+        return not t.is_alive()
+
+    # ---- on the lane's own thread
     def _run(self):
         while True:
             try:
-                if self._run_once():
-                    return
-            except Exception:  # noqa: BLE001 - whatever happens, this thread is the only way to the devices
-                log.exception("I/O thread: unexpected error, carrying on")
+                if self._step():
+                    break
+            except Exception:  # noqa: BLE001 - whatever happens, this thread is the only way to the device
+                log.exception("I/O thread of %s: unexpected error, carrying on", self.name)
                 time.sleep(0.2)
+        for drv in self.drivers:
+            try:
+                drv.close()
+            except Exception as e:  # noqa: BLE001 - it may be unplugged already
+                log.info("closing %s: %s", drv.device.name, e)
 
-    def _run_once(self) -> bool:
-        """Wait for one job and do it. True when the backend is shutting down."""
+    def _step(self) -> bool:
+        """Wait for one job (or for a heartbeat to be due) and do it. True when the lane is to end."""
         with self._cv:
-            while not self._jobs and not self._stop:
-                if not self._cv.wait(self._next_keepalive_wait()):
-                    self._keepalive_locked()
-            if self._stop:
+            while not self._jobs and not self._ending:
+                wait = self._heartbeat_wait()
+                if wait <= 0:
+                    break
+                self._cv.wait(wait)
+            if self._ending:
                 return True
-            _key, job = self._jobs.popitem(last=False)
+            job = self._jobs.popitem(last=False)[1] if self._jobs else None
             self._busy = True
         try:
-            with self._io_lock:
-                kind, dev, payload = job
-                drv = self._drivers.get(dev.index)
-                if drv is None or drv.device is not dev:
-                    raise DeviceError(f"{dev.name} is gone")
-                if kind == "leds":
-                    drv.set_colors(list(payload))
-                else:
-                    mode, save = payload
-                    drv.set_mode(mode, save)
-                self._last_touch[id(drv)] = time.monotonic()
-        except DeviceError as e:
-            log.warning("device error: %s", e)
-            with self._cv:
-                self._errors.append(str(e))
-        except Exception as e:  # noqa: BLE001 - a driver bug must not kill the worker
-            log.exception("driver crashed")
-            with self._cv:
-                self._errors.append(f"{type(e).__name__}: {e}")
+            if job is not None:
+                job()
+            self._heartbeats()
         finally:
             with self._cv:
                 self._busy = False
                 self._cv.notify_all()
         return False
 
-    def _keepalive_drivers(self):
-        # self._drivers is replaced, never changed in place (see _adopt), so this never meets a half-built table
-        return [d for d in self._drivers.values() if callable(getattr(d, "keepalive", None))]
+    def touched(self, drv):
+        self._touch[id(drv)] = time.monotonic()
 
-    def _next_keepalive_wait(self) -> float:
-        """How long the worker may sleep before some driver needs its heartbeat."""
-        now = time.monotonic()
-        soonest = KEEPALIVE_INTERVAL
-        for d in self._keepalive_drivers():
-            interval = max(0.02, float(getattr(d, "keepalive_interval", KEEPALIVE_INTERVAL)))
-            due = self._last_touch.get(id(d), 0.0) + interval - now
-            soonest = min(soonest, max(0.005, due))
-        return soonest
+    def _due_in(self, drv) -> float:
+        interval = max(0.02, float(getattr(drv, "keepalive_interval", KEEPALIVE_INTERVAL)))
+        return self._touch.get(id(drv), 0.0) + interval - time.monotonic()
 
-    def _keepalive_locked(self):
-        """Called from the worker (holding _cv) when idle: ping drivers whose heartbeat interval elapsed."""
+    def _heartbeat_wait(self) -> float:
+        """How long the lane may sleep before some driver in it needs its heartbeat."""
+        due = [self._due_in(d) for d in self.drivers if callable(getattr(d, "keepalive", None))]
+        return min(due + [KEEPALIVE_INTERVAL])
+
+    def _heartbeats(self):
+        for d in self.drivers:
+            if self._ending:
+                return
+            if not callable(getattr(d, "keepalive", None)) or self._due_in(d) > 0:
+                continue
+            try:
+                d.keepalive()
+            except Exception as e:  # noqa: BLE001
+                self._failed(d.device, e, True)
+            else:
+                self._worked(d.device)
+            self.touched(d)
+
+
+class LocalBackend:
+    def __init__(self):
+        # Both are replaced, never changed in place: the window and the I/O threads read them without a lock.
+        self.devices: List[Device] = []
+        self._entries: Dict[int, tuple] = {}  # device index -> (driver, lane, place in the device list)
+        self._lock = threading.Lock()  # for changes to the tables above and the notes below
+        self._mods: Dict[str, dict] = {}  # driver module -> what its last probe saw and brought (see _refresh)
+        self._net_mods: list = []  # driver modules that hold connections, threads or handles of their own
+        self.last_error = ""
+        self._errors: List[str] = []
+        self._logged: Dict[tuple, float] = {}
+        self._trouble: Dict[Tuple[str, str], _Trouble] = {}
+        self._cancel = False  # set by shutdown(): a scan in progress ends at the next opportunity
+        self._scan_lock = threading.Lock()  # one refresh() at a time
+        self._stuck: Dict[str, threading.Thread] = {}  # driver name -> probe that ran out of time, still running
+        self._late_news: set = set()  # drivers whose overdue probe came back with devices: worth one more scan
+        self._late_retried: set = set()
+        self._written: set = set()  # keys of devices this session has sent something to
+        self._chosen: set = set()  # Device.key of those with a look on its way that somebody chose
+        self._memory: Dict[Tuple[str, str], Device] = {}  # every device this session has seen, as last seen
+        self._resend: set = set()  # id() of devices that do not show what they are meant to (see needs_look)
+
+    # ---- errors ---------------------------------------------------------------------
+    def _failed(self, dev: Device, e: Exception, quiet: bool = False):
+        """A driver raised. Note it, and have the device looked for again if it is gone or keeps failing."""
         now = time.monotonic()
-        due = [
-            d
-            for d in self._keepalive_drivers()
-            if now - self._last_touch.get(id(d), 0.0)
-            >= max(0.02, float(getattr(d, "keepalive_interval", KEEPALIVE_INTERVAL)))
-        ]
-        if not due:
+        text = str(e) if isinstance(e, DeviceError) else f"{type(e).__name__}: {e}"
+        with self._lock:
+            again = now - self._logged.get((dev.key, text), -1e9) < LOG_AGAIN
+            if not again:
+                self._logged[(dev.key, text)] = now
+            if self._entry(dev)[0] is None:  # let go of already: its last words change nothing
+                return
+            if not quiet:
+                self._errors.append(f"{dev.name}: {text}")
+                del self._errors[:-20]
+            t = self._trouble.setdefault(dev.key, _Trouble())
+            t.fails += 1
+            t.last = now
+            if isinstance(e, DeviceGone) or t.fails >= FAILS_BEFORE_RESCAN:
+                t.wants_scan = True
+        if again:
             return
-        self._busy = True
-        self._cv.release()
-        try:
-            with self._io_lock:
-                for d in due:
-                    try:
-                        d.keepalive()
-                    except DeviceError as e:
-                        log.warning("keepalive failed: %s", e)
-                    except Exception:  # noqa: BLE001
-                        log.exception("keepalive crashed")
-                    self._last_touch[id(d)] = time.monotonic()
-        finally:
-            self._cv.acquire()
-            self._busy = False
-            self._cv.notify_all()
+        if isinstance(e, DeviceError):
+            log.warning("%s: %s", dev.name, e)
+        else:
+            log.error("the driver of %s failed", dev.name, exc_info=e)
 
-    def _enqueue(self, key: Tuple[int, str], job: tuple):
-        with self._cv:
-            self._jobs[key] = job
-            self._cv.notify_all()
+    def _worked(self, dev: Device):
+        if dev.key not in self._trouble:
+            return
+        with self._lock:
+            t = self._trouble.get(dev.key)
+            if t is None:
+                return
+            t.fails, t.wants_scan = 0, False
+            if time.monotonic() - t.last > TROUBLE_FORGOTTEN:
+                del self._trouble[dev.key]
 
-    def wait_idle(self, timeout: float = 5.0) -> bool:
-        deadline = time.monotonic() + timeout
-        with self._cv:
-            while self._jobs or self._busy:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                self._cv.wait(remaining)
-        return True
+    def _troubled(self) -> set:
+        """Keys of devices that are worth looking for again now."""
+        now = time.monotonic()
+        with self._lock:
+            return {k for k, t in self._trouble.items() if t.wants_scan and now >= t.not_before}
 
     def take_error(self) -> str:
-        with self._cv:
-            if not self._errors:
-                return ""
-            msg = self._errors[-1]
+        with self._lock:
+            msg = self._errors[-1] if self._errors else ""
             self._errors.clear()
             return msg
 
@@ -228,56 +340,103 @@ class LocalBackend:
     def connect(self):
         self.refresh()
 
+    def _lanes(self) -> List[_Lane]:
+        return list({id(lane): lane for _drv, lane, _p in self._entries.values()}.values())
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        return all([lane.wait_idle(deadline) for lane in self._lanes()])
+
+    def _let_go(self, drivers: Optional[list], wait: float) -> List[str]:
+        """Close these drivers (None: all). Returns the names of devices that were still busy after `wait`
+        seconds; their lanes close them as soon as they can."""
+        with self._lock:
+            entries = self._entries
+            going = {i for i, (drv, _l, _p) in entries.items() if drivers is None or any(drv is d for d in drivers)}
+            # a lane ends as a whole; devices that share one come from one driver module, so they leave together
+            lanes = {id(entries[i][1]): entries[i][1] for i in going}
+            going = {i for i, (_d, lane, _p) in entries.items() if id(lane) in lanes}
+            self._entries = {i: e for i, e in entries.items() if i not in going}
+            self.devices = [d for d in self.devices if d.index not in going]
+        deadline = time.monotonic() + min(2.0, wait)
+        for lane in lanes.values():  # what was asked for last still goes out
+            lane.wait_idle(deadline)
+        for lane in lanes.values():
+            lane.finish()
+        deadline = time.monotonic() + wait
+        left = [lane.name for lane in lanes.values() if not lane.join(deadline)]
+        for name in left:
+            log.warning("%s is still busy after %.0f s; going on without it", name, wait)
+        return left
+
     def close(self, wait: float = 10.0) -> bool:
-        """Let go of every device. False if the devices were busy for longer than `wait` (nothing was closed)."""
-        self.wait_idle(2.0)
-        with self._cv:
-            self._jobs.clear()
-        if not self._io_lock.acquire(timeout=wait):
-            log.warning("devices still busy after %.0f s, not closing them", wait)
-            return False
-        try:
-            drivers, self._drivers, self.devices = self._drivers, {}, []
-            for drv in drivers.values():
-                try:
-                    drv.close()
-                except Exception:  # noqa: BLE001
-                    pass
-        finally:
-            self._io_lock.release()
-        return True
+        """Let go of every device. False if one was busy for longer than `wait` (it is closed when it comes back)."""
+        left = self._let_go(None, wait)
+        self._mods = {}
+        return not left
 
     def shutdown(self):
         """The program ends. Never waits long: a scan in progress is told to stop, a driver that hangs is left."""
         self._cancel = True
         self.close(wait=3.0)
-        for mod in self._net_mods:  # network drivers may hold connections / threads of their own
+        for mod in self._net_mods:
             if callable(getattr(mod, "shutdown", None)):
                 try:
                     mod.shutdown()
                 except Exception:  # noqa: BLE001
                     log.exception("shutdown failed in %s", mod.__name__)
-        with self._cv:
-            self._stop = True
-            self._cv.notify_all()
 
-    def _fingerprint(self, adopted: bool = False) -> set:
-        """What is plugged in / on the network right now; a change means "rescan".
-
-        Drivers for things that are not USB (network lights) add to it through two module functions:
-        fingerprint() = present now, probed() = what the last probe() handed out. adopted=True asks for
-        the latter, so a light that answered a moment too late for the probe still triggers a rescan."""
+    # ---- what is there ----------------------------------------------------------------
+    @staticmethod
+    def _usb_present() -> FrozenSet[tuple]:
+        """The HID interfaces plugged in right now. `instance` tells a device from the same one replugged."""
         try:
-            fp = {(i.path, i.vid, i.pid) for i in hidraw.enumerate_hid(with_descriptors=False)}
+            infos = hidraw.enumerate_hid(with_descriptors=False)
         except DeviceError:
-            fp = set()
-        for mod in self._net_mods:
+            return frozenset()
+        return frozenset((i.path, i.vid, i.pid, getattr(i, "instance", "")) for i in infos)
+
+    @staticmethod
+    def _presence(mod, usb: FrozenSet[tuple], adopted: bool = False) -> FrozenSet:
+        """What a driver module would want to know about right now: a change means "probe it again".
+
+        USB drivers: every interface of the vendors they serve, and what the module's also_present() adds to that
+        (devices behind a receiver that woke up). Drivers for things that are not USB (network
+        lights) have two functions for it: fingerprint() = present now, probed() = what the last probe() handed
+        out. adopted=True asks for the latter, so a light that answered a moment too late for the probe still
+        triggers a rescan."""
+        if callable(getattr(mod, "fingerprint", None)):
             fn = getattr(mod, "probed" if adopted and callable(getattr(mod, "probed", None)) else "fingerprint")
             try:
-                fp |= {(mod.__name__, x) for x in fn()}
+                return frozenset(fn())
             except Exception:  # noqa: BLE001 - presence checks must never take the poll down
                 log.exception("presence check failed in %s", mod.__name__)
-        return fp
+                return frozenset()
+        vendors = {v for v, _p in getattr(mod, "USB_IDS", None) or ()}
+        there = frozenset(x for x in usb if x[1] in vendors)
+        if there and callable(getattr(mod, "also_present", None)):
+            try:
+                there |= mod.also_present()
+            except Exception:  # noqa: BLE001
+                log.exception("presence check failed in %s", mod.__name__)
+        return there
+
+    def poll_notifications(self) -> bool:
+        """Has something been plugged in, unplugged, or turned up on the network since the last scan, or has a
+        device stopped answering? (Safe to call from any thread; while a scan is running the answer is "no".)"""
+        if not self._scan_lock.acquire(blocking=False):
+            return False
+        try:
+            # a driver that ran out of time in the last scan may have found something after all
+            return bool(self._late_news or self._troubled() or self._changed(self._usb_present()))
+        except (OSError, DeviceError):
+            return False
+        finally:
+            self._scan_lock.release()
+
+    def _changed(self, usb: FrozenSet[tuple]) -> set:
+        """Names of the driver modules that would see something else now than at their last probe."""
+        return {n for n, rec in self._mods.items() if self._presence(rec["mod"], usb) != rec["seen"]}
 
     def _probe(self, mod, limit: float) -> list:
         """mod.probe() on a thread of its own, given up on after `limit` seconds (the thread is left to finish;
@@ -311,7 +470,7 @@ class LocalBackend:
                 log.warning("%s came back after the scan had moved on (%d device(s))", name, len(late))
                 if late and name not in self._late_retried:
                     self._late_retried.add(name)
-                    self._late_news = True
+                    self._late_news.add(mod.__name__)
 
         t = threading.Thread(target=work, name=f"rgbdeck-probe-{name}", daemon=True)
         t.start()
@@ -335,142 +494,277 @@ class LocalBackend:
             raise box["error"]
         return box.get("drivers") or []
 
-    def refresh(self, progress=None):
-        """Re-enumerate everything. Devices still present keep their colors/mode state.
+    def refresh(self, progress=None, only_changed: bool = False, also: tuple = ()):
+        """Look for devices. Those still present keep their colors/mode state.
+
+        only_changed=False closes everything and starts over. only_changed=True probes just the drivers for
+        which something has changed (plugged in, unplugged, a device that stopped answering, a driver that had
+        trouble last time) plus the modules named in `also`; every other device is left alone and keeps working.
 
         USB devices come first; once they are in, progress() is called (if given) and the drivers that may
         wait for answers (network and Bluetooth lights, graphics cards) follow, without holding up the
         devices already found."""
         with self._scan_lock:
             try:
-                self._refresh(progress)
+                self._refresh(progress, only_changed, also)
             except _Cancelled:
                 log.info("scan stopped: the program is closing")
 
-    def _refresh(self, progress):
-        old = {(d.name, d.location): d for d in self.devices}
-        if not self.close():
-            raise DeviceError("the devices are busy, try again in a moment")
-        errors: List[str] = []
-        self._late_news = False
+    def _refresh(self, progress, only_changed: bool, also: tuple):
         mods = discover_drivers()
-        self._net_mods = [m for m in mods if callable(getattr(m, "fingerprint", None))]
-        first = [m for m in mods if not is_late(m)]
-        late = [m for m in mods if is_late(m)]
+        order = [m.__name__ for m in mods]
+        self._net_mods = [m for m in mods if callable(getattr(m, "shutdown", None))]
+        troubled = self._troubled()
+        with self._lock:  # looked for now; if that does not help, wait longer before the next time
+            for k, t in self._trouble.items():
+                if t.wants_scan:
+                    t.not_before = time.monotonic() + TROUBLE_WAIT[min(t.scans, len(TROUBLE_WAIT) - 1)]
+                    t.scans += 1
+                    t.fails, t.wants_scan = 0, False
+        usb = self._usb_present()
+        if only_changed and self._mods:
+            wanted = self._changed(usb) | self._late_news | {f"rgbdeck.hw.{n}" for n in also}
+            wanted |= {
+                n for n, r in self._mods.items() if r["error"] or any(d.device.key in troubled for d in r["drivers"])
+            }
+            mods = [m for m in mods if m.__name__ in wanted or m.__name__ not in self._mods]
+        self._late_news = set()
+        before = {m.__name__: self._mods.get(m.__name__, {}) for m in mods}
+        busy = self._let_go([d for r in before.values() for d in r.get("drivers", ())], 10.0) if only_changed else None
+        if busy is None:
+            busy = self._let_go(None, 10.0)
+            self._mods = {}
+        problems = [f"{name} is still busy with an earlier command" for name in busy]
 
-        def found(mod, limit) -> list:
+        def look(mod, limit):
             if self._cancel:
                 raise _Cancelled()
-            experimental = bool(getattr(mod, "EXPERIMENTAL", mod.__name__.rsplit(".", 1)[-1] not in PREFERRED_DRIVERS))
+            name = mod.__name__
+            experimental = bool(getattr(mod, "EXPERIMENTAL", name.rsplit(".", 1)[-1] not in PREFERRED_DRIVERS))
+            error, drivers = "", []
             try:
                 drivers = self._probe(mod, limit)
-            except DeviceError as e:
-                errors.append(str(e))
-                return []
             except _Cancelled:
                 raise
+            except DeviceError as e:
+                error = str(e)
             except Exception as e:  # noqa: BLE001
-                log.error("probe failed in %s", mod.__name__, exc_info=e)
-                errors.append(f"{mod.__name__}: {e}")
-                return []
-            for drv in drivers:
-                drv.device.experimental = experimental
-            return drivers
+                log.error("probe failed in %s", name, exc_info=e)
+                error = f"{name}: {e}"
+            rec = {"mod": mod, "drivers": drivers, "error": error, "usb": self._presence(mod, usb)}
+            rec["seen"] = self._presence(mod, usb, adopted=True)
+            place = (is_late(mod), order.index(name))
+            lanes = self._adopt(drivers, experimental, place, before[name].get("usb"), rec["usb"], troubled)
+            self._mods = {**self._mods, name: rec}
+            return lanes
 
-        with self._io_lock:  # the worker stays away from the devices while their drivers talk to them
-            for mod in first:
-                for drv in found(mod, PROBE_LIMIT):
-                    self._adopt(drv, old)
-        self.last_error = "; ".join(errors)
+        started: List[_Lane] = []
+        try:
+            for mod in mods:
+                if not is_late(mod):
+                    started += look(mod, PROBE_LIMIT)
+        finally:  # the devices found above stay quiet until every USB driver has had its look around
+            for lane in started:
+                lane.start()
+        self.last_error = "; ".join(problems + [r["error"] for r in self._mods.values() if r["error"]])
+        late = [m for m in mods if is_late(m)]
         if late and progress is not None and self.devices:
             progress()
-        for mod in late:
-            drivers = found(mod, LATE_PROBE_LIMIT)  # may take seconds: the devices above stay usable meanwhile
-            with self._io_lock:
-                for drv in drivers:
-                    self._adopt(drv, old)
-        self.last_error = "; ".join(errors)
-        self._seen = self._fingerprint(adopted=True)
-        log.info("devices: %s", [f"{d.type_name}:{d.name}" for d in self.devices])
-        if errors:
+        for mod in late:  # may take seconds: the devices above stay usable meanwhile
+            for lane in look(mod, LATE_PROBE_LIMIT):
+                lane.start()
+        self.last_error = "; ".join(problems + [r["error"] for r in self._mods.values() if r["error"]])
+        here = {d.key for d in self.devices}
+        with self._lock:
+            for k in troubled - here:  # plugged in, but it did not answer the probe either: keep looking
+                if k in self._trouble and any(x[0] in k[1].split() for x in usb):
+                    self._trouble[k].wants_scan = True
+        log.info(
+            "looked with %s; devices: %s",
+            "every driver" if not only_changed else [m.__name__.rsplit(".", 1)[-1] for m in mods] or "no driver",
+            [f"{d.type_name}:{d.name}" for d in self.devices],
+        )
+        if self.last_error:
             log.warning("scan problems: %s", self.last_error)
 
-    def _adopt(self, drv, old):
-        dev = drv.device
-        dev.index = len(self.devices)
-        prev = old.get((dev.name, dev.location))
-        if prev is not None:
-            dev.active_mode = prev.active_mode if prev.active_mode < len(dev.modes) else 0
-            if len(prev.colors) == len(dev.colors):
-                dev.colors = list(prev.colors)
-            for m_new in dev.modes:
-                m_old = prev.mode_named(m_new.name)
-                if m_old:
-                    m_new.speed, m_new.brightness, m_new.direction = m_old.speed, m_old.brightness, m_old.direction
-                    m_new.color_mode, m_new.colors = m_old.color_mode, list(m_old.colors)
-        # new objects instead of changes in place: the window and the worker read these from other threads
-        self._drivers = {**self._drivers, dev.index: drv}
-        self.devices = self.devices + [dev]
+    def _remembered(self, dev: Device, found: set) -> Optional[Device]:
+        """This device as this session last knew it. A replugged one may have come back under another path."""
+        prev = self._memory.get(dev.key)
+        if prev is None:
+            here = found | {d.key for d in self.devices}
+            gone = [
+                d for k, d in self._memory.items() if d.name == dev.name and d.serial == dev.serial and k not in here
+            ]
+            prev = gone[0] if len(gone) == 1 else None
+        return prev
 
-    def poll_notifications(self) -> bool:
-        """Has something been plugged in, unplugged, or turned up on the network since the last scan?
-        (Safe to call from any thread; while a scan is running the answer is "no".)"""
-        if not self._scan_lock.acquire(blocking=False):
-            return False
-        try:
-            if self._late_news:  # a driver that ran out of time in the last scan has found something after all
-                return True
-            return self._fingerprint() != self._seen
-        except (OSError, DeviceError):
-            return False
-        finally:
-            self._scan_lock.release()
+    def _adopt(self, drivers: list, experimental: bool, place, usb_before, usb_now, troubled: set) -> List[_Lane]:
+        """Take over what a probe has found. Returns the new lanes, not started yet."""
+        lanes: Dict[object, _Lane] = {}
+        done: List[Device] = []
+        found = {drv.device.key for drv in drivers}
+        for drv in drivers:
+            dev = drv.device
+            dev.experimental = experimental
+            prev = self._remembered(dev, found)
+            if prev is not None:
+                dev.active_mode = prev.active_mode if prev.active_mode < len(dev.modes) else 0
+                if len(prev.colors) == len(dev.colors):
+                    dev.colors = list(prev.colors)
+                for m_new in dev.modes:
+                    m_old = prev.mode_named(m_new.name)
+                    if m_old:
+                        m_new.speed, m_new.brightness, m_new.direction = m_old.speed, m_old.brightness, m_old.direction
+                        m_new.color_mode, m_new.colors = m_old.color_mode, list(m_old.colors)
+            group = getattr(drv, "io_key", None)
+            group = id(drv) if group is None else group
+            if group not in lanes:
+                lanes[group] = _Lane(dev.name, self._failed, self._worked)
+            lane = lanes[group]
+            lane.drivers.append(drv)
+            with self._lock:
+                if self._cancel:  # shutdown() has already let go of everything else
+                    lane.finish()
+                    raise _Cancelled()
+                dev.successor = None
+                if prev is not None:
+                    was, now = prev.key, dev.key
+                    self._memory.pop(was, None)
+                    changed_meanwhile = id(prev) in self._resend
+                    self._resend.discard(id(prev))
+                    if was in self._written:
+                        self._written.discard(was)
+                        self._written.add(now)
+                        if (
+                            getattr(drv, "resets_on_close", False)  # hands the lights back when closed
+                            or was in troubled
+                            or was != now
+                            or changed_meanwhile
+                            or _of(dev, usb_before) != _of(dev, usb_now)  # unplugged and back: starts from scratch
+                        ):
+                            self._resend.add(id(dev))
+                    if prev is not dev:  # a driver may hand out the very same object again
+                        prev.successor = dev
+                self._memory[dev.key] = dev
+                used = set(self._entries)
+                dev.index = next(i for i in range(len(used) + 1) if i not in used)
+                entries = {**self._entries, dev.index: (drv, lane, place + (len(done),))}
+                self._entries = entries
+                self.devices = sorted(self.devices + [dev], key=lambda d: entries[d.index][2])
+                done.append(dev)
+        return list(lanes.values())
 
     def was_written(self, dev: Device) -> bool:
         """Has this session sent the device a color or a mode? If not, it still shows what it showed before
         RGB Deck started, and what the app holds for it is a guess."""
-        return (dev.name, dev.location) in self._written
+        return dev.key in self._written
+
+    def needs_look(self, dev: Device) -> bool:
+        """The device does not show what it is meant to: it was unplugged, its driver gave the lights back when
+        it was closed, or its look was changed while it was being looked for. True once per device and scan."""
+        if id(dev) in self._resend:
+            self._resend.discard(id(dev))
+            return True
+        return False
+
+    def _entry(self, dev: Device) -> tuple:
+        drv, lane, _place = self._entries.get(dev.index, (None, None, None))
+        return (drv, lane) if drv is not None and drv.device is dev else (None, None)
 
     def driver_for(self, dev: Device):
-        return self._drivers.get(dev.index)
+        """The driver of a connected device, None for one that is gone."""
+        return self._entry(dev)[0]
+
+    def is_here(self, dev: Device) -> bool:
+        return self._entry(dev)[0] is not None
 
     # ---- commands ----------------------------------------------------------------------
-    def update_leds(self, dev: Device, colors: List[int]):
-        if dev.index not in self._drivers:
-            raise DeviceError(f"{dev.name} is gone")
-        dev.colors = list(colors)
-        self._written.add((dev.name, dev.location))
-        self._enqueue((dev.index, "leds"), ("leds", dev, list(colors)))
+    @staticmethod
+    def _newest(dev: Device) -> Device:
+        """A scan may have replaced this object while the window was still working with it."""
+        while dev.successor is not None:
+            dev = dev.successor
+        return dev
 
-    def update_mode(self, dev: Device, mode: Mode, save: bool = False):
-        if dev.index not in self._drivers:
-            raise DeviceError(f"{dev.name} is gone")
+    def _send(self, dev: Device, kind: str, fn: Callable) -> bool:
+        with self._lock:
+            self._written.add(dev.key)
+            drv, lane = self._entry(dev)
+            if drv is None:  # gone, or being looked for right now: it gets the look when it is back
+                self._resend.add(id(dev))
+                return False
+
+        def job():
+            try:
+                fn(drv)
+            except Exception as e:  # noqa: BLE001 - a driver bug must not end the lane
+                self._failed(dev, e)
+            else:
+                self._worked(dev)
+            finally:
+                lane.touched(drv)
+
+        lane.put((dev.index, kind), job)
+        return True
+
+    def update_leds(self, dev: Device, colors: List[int], passing: bool = False) -> bool:
+        """Show these colors. Never waits and never raises; False if the device is not there at the moment (it
+        gets them when it comes back). passing: a frame of an animation or an effect, not a look somebody chose:
+        a room light that was switched off by phone stays off then."""
+        dev.colors = list(colors)
+        frame = list(colors)
+        now = self._newest(dev)
+        if now is not dev and len(now.colors) == len(frame):
+            dev, now.colors = now, list(frame)
+        if not passing:
+            self._chosen.add(dev.key)
+
+        def show(drv):
+            chosen = dev.key in self._chosen  # this frame may have taken the place of a chosen look
+            self._chosen.discard(dev.key)
+            if getattr(drv, "knows_passing", False):
+                drv.set_colors(list(frame), passing=not chosen)
+            else:
+                drv.set_colors(list(frame))
+
+        return self._send(dev, "leds", show)
+
+    def update_mode(self, dev: Device, mode: Mode, save: bool = False) -> bool:
         dev.active_mode = mode.index
-        self._written.add((dev.name, dev.location))
-        self._enqueue((dev.index, "mode"), ("mode", dev, (mode, save)))
+        now = copy.copy(mode)  # as it is asked for: the window may change the original before its turn comes
+        now.colors = list(mode.colors)
+        newest = self._newest(dev)
+        same = newest.mode_named(mode.name) if newest is not dev else None
+        if same is not None:
+            same.speed, same.brightness, same.direction = mode.speed, mode.brightness, mode.direction
+            same.color_mode, same.colors = mode.color_mode, list(mode.colors)
+            dev, now.index, newest.active_mode = newest, same.index, same.index
+        return self._send(dev, "save" if save else "mode", lambda drv: drv.set_mode(now, save))
+
+    def _ask(self, dev: Device, what: str, timeout: float, *args):
+        drv, lane = self._entry(dev)
+        fn = getattr(drv, what, None)
+        if not callable(fn):
+            return None
+        return lane.call(lambda: fn(*args), timeout)
 
     def read_colors(self, dev: Device) -> Optional[List[int]]:
-        drv = self._drivers.get(dev.index)
-        if drv and hasattr(drv, "read_colors"):
-            self.wait_idle()
-            with self._io_lock:
-                return drv.read_colors()
-        return None
+        return self._ask(dev, "read_colors", 10.0)
 
     def resize_zone(self, dev: Device, zone_index: int, count: int) -> bool:
         """For zones with leds_min != leds_max (LED strips / fan hubs): set the LED count on the driver."""
-        drv = self._drivers.get(dev.index)
-        if not drv or not callable(getattr(drv, "resize_zone", None)):
+        if not callable(getattr(self.driver_for(dev), "resize_zone", None)):
             return False
-        self.wait_idle()
-        with self._io_lock:
-            drv.resize_zone(zone_index, count)
+        self._ask(dev, "resize_zone", 3.0, zone_index, count)
         return True
 
     def battery(self, dev: Device) -> Optional[Tuple[int, bool]]:
-        drv = self._drivers.get(dev.index)
-        if drv and hasattr(drv, "battery"):
-            self.wait_idle(1.0)
-            with self._io_lock:
-                return drv.battery()
-        return None
+        return self._ask(dev, "battery", 10.0)
+
+
+def _of(dev: Device, usb) -> set:
+    """The part of a presence set that concerns this device (all of it if its location names no interface)."""
+    usb = usb or frozenset()
+    words = dev.location.split()
+    mine = {x for x in usb if isinstance(x, tuple) and x and x[0] in words}
+    return mine or set(usb)

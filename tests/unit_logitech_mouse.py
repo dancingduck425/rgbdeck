@@ -428,5 +428,125 @@ check(
     "Static black keeps marker 0, persist@12",
 )
 
+# ---- 5. sleeping, silent and returning mice ----------------------------------------------------------------------
+awake = make_mouse_8071(1, busy_once=False)
+how = {"it": "awake"}
+
+
+def moody(pkt):
+    if how["it"] == "asleep":  # the receiver answers for it
+        return [bytes([0x10, 1, 0x8F, pkt[2], pkt[3], 0x09, 0x00])]
+    return [] if how["it"] == "silent" else awake(pkt)
+
+
+def took(fn, *a):
+    t0 = time.monotonic()
+    try:
+        fn(*a)
+        said = "ok"
+    except DeviceError as e:
+        said = type(e).__name__
+    return said, time.monotonic() - t0
+
+
+hid = FakeHid(moody)
+link = lm.HidppLink(hid, wireless=True)
+dev = lm.LogitechHidppDevice(link, 1, 0x407F, "G502", "Mouse", "HID: x")
+dev.set_colors([RED, BLUE])
+hid.writes.clear()
+dev.keepalive()
+check(hid.writes == [], "nothing goes over the radio while all is well")
+hid.queue.append(short_frame(1, 0x41, 0x04, b"\x02\x7f\x40"))
+dev.keepalive()
+claim1 = long_frame(1, 0x0E, 0x57, bytes([0x01, 0x03, 0x06]))
+check(
+    claim1 in hid.writes and long_frame(1, 0x0E, 0x17, bytes([0, 1, 0xFF, 0, 0, 2])) in hid.writes,
+    "a mouse that switched off and on again gets its color back",
+)
+how["it"] = "asleep"
+said, secs = took(dev.set_colors, [BLUE, BLUE])
+check(said == "ok" and secs < 0.1, f"a sleeping mouse is no error ({said}, {secs:.3f} s)")
+said, _ = took(dev.set_mode, d.modes[0], True)
+check(said == "DeviceError", "unless something is to be stored in it")
+how["it"] = "awake"
+hid.writes.clear()
+dev._retry_at = 0
+dev.keepalive()
+check(
+    claim1 in hid.writes and long_frame(1, 0x0E, 0x17, bytes([0, 1, 0, 0, 0xFF, 2])) in hid.writes,
+    "it gets what it missed when it is back",
+)
+how["it"] = "silent"
+said, secs = took(dev.set_colors, [RED, RED])
+check(said == "DeviceError" and secs < 1.6, f"one that says nothing is an error ({secs:.2f} s)")
+said, secs = took(dev.set_colors, [BLUE, RED])
+check(said == "ok" and secs < 0.05, f"and does not cost that again for every frame ({secs:.3f} s)")
+how["it"] = "awake"
+hid.writes.clear()
+dev._retry_at = 0
+dev.set_colors([BLUE, RED])
+check(claim1 in hid.writes and dev.sent == [BLUE, RED] and not dev._stale, "it is claimed again once it answers")
+
+# a question asked twice is answered twice: the second answer must not be taken for that to the next question
+slow = {"n": 0}
+
+
+def slow_start(pkt):
+    slow["n"] += 1
+    if slow["n"] == 1:
+        return []  # this answer comes together with the next one
+    return awake(pkt) * 2 if slow["n"] == 2 else awake(pkt)
+
+
+hid = FakeHid(slow_start)
+dev = lm.LogitechHidppDevice(lm.HidppLink(hid, wireless=True), 1, 0x407F, "G502", "Mouse", "HID: x")
+check(
+    dev.feat[0x0005] == 3 and dev.feat[0x8071] == 0x0E and dev.feat[0x8080] == 0,
+    "a slow first answer does not shift the feature table",
+)
+
+# the timers set in the mouse are kept
+stock = make_mouse_8071(1, busy_once=False)
+hid = FakeHid(
+    lambda p: [long_frame(1, 0x0E, 0x77, bytes([0, 0, 0, 0, 30, 2, 0x58]))] if p[2:5] == b"\x0e\x77\0" else stock(p)
+)
+dev = lm.LogitechHidppDevice(lm.HidppLink(hid, wireless=True), 1, 0x407F, "G502", "Mouse", "HID: x")
+dev.set_colors([RED, RED])
+check(
+    long_frame(1, 0x0E, 0x77, bytes([1, 0, 0, 0, 30, 2, 0x58])) in hid.writes,
+    "its own dim and sleep times are written back, not others",
+)
+
+# ---- 6. a mouse that was asleep when its receiver was looked at ----------------------------------------------------
+from rgbdeck.hw.hidinfo import HidInfo  # noqa: E402
+
+nodes = []
+
+
+def open_node(path):
+    nodes.append(FakeHid(script if path == "/dev/hidraw7" else make_mouse_8071(0xFF), path))
+    return nodes[-1]
+
+
+there = [HidInfo("/dev/hidraw7", 0x046D, 0xC539, "", 2, b""), HidInfo("/dev/hidraw8", 0x046D, 0xC08B, "", 1, b"")]
+there.append(HidInfo("/dev/hidraw9", 0x046D, 0xC08B, "", 1, b""))
+lm.HidDevice, lm.enumerate_hid = open_node, lambda vid: there
+found = lm.probe()
+check(
+    [x.device.location[5:17] for x in found] == ["/dev/hidraw7", "/dev/hidraw8", "/dev/hidraw9"],
+    "two of the same mouse are two mice",
+)
+ear = lm._ears["/dev/hidraw7"]
+before = lm.also_present()
+ear.queue = [short_frame(1, 0x41, 0x04, b"\x02\x7f\x40"), short_frame(2, 0x41, 0x04, b"\x42\x79\x40")]
+check(lm.also_present() == before, "a listed mouse that returns, or one that leaves, is no news")
+ear.queue = [short_frame(2, 0x41, 0x04, b"\x02\x79\x40")]
+check(lm.also_present() != before, "a mouse that was asleep and wakes up is")
+check(lm.also_present() == lm.also_present(), "once")
+for x in found:
+    x.close()
+lm.shutdown()
+check(all(n.closed for n in nodes), "every handle is closed in the end")
+
 print("\nALL PASSED" if not fails else "\nFAILURES: " + str(fails))
 sys.exit(1 if fails else 0)

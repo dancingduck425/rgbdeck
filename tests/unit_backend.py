@@ -219,12 +219,13 @@ check(
 )
 release.set()
 
-# a table of drivers that changes under the worker's feet must not end the worker
+# an error inside a lane itself must not end it
 b = backend.LocalBackend()
-backend.discover_drivers = lambda: [fake_module([FakeDriver("A", keepalive=True)])]
+one = FakeDriver("A", keepalive=True)
+backend.discover_drivers = lambda: [fake_module([one])]
 b.refresh()
-real = b._next_keepalive_wait
-calls = []
+lane = b._entry(b.devices[0])[1]
+real, calls = lane._heartbeats, []
 
 
 def broken_once():
@@ -234,16 +235,209 @@ def broken_once():
     return real()
 
 
-b._next_keepalive_wait = broken_once
+lane._heartbeats = broken_once
 b.update_leds(b.devices[0], [3] * 4)
 b.wait_idle(1.0)
 time.sleep(0.5)
 b.update_leds(b.devices[0], [4] * 4)
-check(
-    b.wait_idle(2.0) and b.devices[0].colors == [4] * 4 and len(calls) > 1,
-    "the I/O thread survives an error of its own",
-)
+check(b.wait_idle(2.0) and one.writes[-1] == [4] * 4 and len(calls) > 1, "a lane survives an error of its own")
 b.shutdown()
+
+
+# ---- every device has its own lane -------------------------------------------------------------------------
+def usb(*items):
+    """Pretend these HID interfaces are plugged in: (path, vendor, product, instance)."""
+    from rgbdeck.hw.hidinfo import HidInfo
+
+    infos = [HidInfo(p, v, i, "", 0, b"", inst) for p, v, i, inst in items]
+    backend.hidraw.enumerate_hid = lambda *a, **k: list(infos)
+
+
+def at(drv, path):
+    drv.device.location = f"HID: {path}"
+    return drv
+
+
+usb()
+slow, quick = FakeDriver("Slow", slow=0.3), FakeDriver("Quick")
+backend.discover_drivers = lambda: [fake_module([slow, quick])]
+b = backend.LocalBackend()
+b.refresh()
+for i in range(10):
+    b.update_leds(b.devices[0], [i] * 4)
+    b.update_leds(b.devices[1], [i] * 4)
+    time.sleep(0.03)
+check(len(quick.writes) == 10, f"a slow device does not hold up another one ({len(quick.writes)}/10 frames)")
+b.wait_idle(3)
+order = []
+slow.set_colors = lambda c: (time.sleep(0.1), order.append(c[0]))
+slow.set_mode = lambda m, save=False: order.append(m.name + ("+save" if save else ""))
+S = b.devices[0]
+b.update_leds(S, [1] * 4)
+time.sleep(0.03)
+b.update_leds(S, [2] * 4)
+b.update_mode(S, S.modes[1])
+b.update_leds(S, [3] * 4)
+b.wait_idle(3)
+check(order == [1, "Static", 3], f"the colors asked for after a mode arrive after it ({order})")
+order.clear()
+b.update_leds(S, [1] * 4)
+time.sleep(0.03)
+b.update_mode(S, S.modes[1], save=True)
+b.update_mode(S, S.modes[0])
+b.wait_idle(3)
+check(order == [1, "Static+save", "Direct"], f"storing a mode is not swallowed by the next one ({order})")
+S.modes[1].colors = [5]
+seen = []
+slow.set_mode = lambda m, save=False: seen.append(list(m.colors))
+b.update_leds(S, [1] * 4)
+b.update_mode(S, S.modes[1])
+S.modes[1].colors = [6]
+b.wait_idle(3)
+check(seen == [[5]], f"a mode arrives as it was when it was asked for ({seen})")
+
+# devices behind one USB handle share a lane, and take turns in it
+twin1, twin2 = FakeDriver("Twin 1", slow=0.02), FakeDriver("Twin 2", slow=0.02)
+twin1.io_key = twin2.io_key = "receiver"
+overlap, inside = [], []
+for t in (twin1, twin2):
+
+    def paint(colors, t=t):
+        overlap.append(len(inside))
+        inside.append(1)
+        time.sleep(0.02)
+        inside.pop()
+        t.writes.append(list(colors))
+
+    t.set_colors = paint
+backend.discover_drivers = lambda: [fake_module([twin1, twin2])]
+b.refresh()
+for i in range(40):
+    b.update_leds(b.devices[0], [i] * 4)
+    b.update_leds(b.devices[1], [i] * 4)
+    time.sleep(0.005)
+b.wait_idle(3)
+check(not any(overlap), "devices behind one receiver are never written to at once")
+check(min(len(twin1.writes), len(twin2.writes)) >= 3, f"and take turns ({len(twin1.writes)}, {len(twin2.writes)})")
+b.shutdown()
+
+
+# ---- rescans touch what has changed and nothing else --------------------------------------------------------
+class Shelf:
+    """A driver module that hands out a new driver for each of its plugged-in devices at every probe."""
+
+    def __init__(self, name, vendor, **devices):
+        self.__name__ = f"rgbdeck.hw.{name}"
+        self.USB_IDS = [(vendor, 1)]
+        self.devices, self.probes, self.made = devices, 0, {}
+        self.closed = []
+
+    def probe(self):
+        self.probes += 1
+        out = []
+        for name, path in self.devices.items():
+            drv = at(FakeDriver(name), path)
+            drv.close = lambda name=name: self.closed.append(name)
+            self.made[name] = drv
+            out.append(drv)
+        return out
+
+
+keys, mice = Shelf("keys", 0x11, Keys="/dev/hidraw1"), Shelf("mice", 0x22, Mouse="/dev/hidraw10")
+usb(("/dev/hidraw1", 0x11, 1, "a"), ("/dev/hidraw10", 0x22, 1, "b"))
+backend.discover_drivers = lambda: [keys, mice]
+b = backend.LocalBackend()
+b.refresh()
+K, M = b.devices
+b.update_leds(K, [7] * 4)
+b.update_mode(M, M.modes[1])
+b.wait_idle()
+check(b.poll_notifications() is False, "nothing has changed")
+usb(("/dev/hidraw1", 0x11, 1, "a"), ("/dev/hidraw10", 0x22, 1, "c"))  # the mouse, out and in again
+check(b.poll_notifications() is True, "a device replugged between two looks is noticed")
+b.refresh(only_changed=True)
+check((keys.probes, mice.probes) == (1, 2) and not keys.closed, "only the driver concerned looks again")
+check(b.devices[0] is K and b.driver_for(K) is keys.made["Keys"], "the other device goes on undisturbed")
+M2 = b.devices[1]
+check(M2 is not M and M2.active_mode == 1 and b.needs_look(M2), "the replugged one is known and needs its look again")
+check(not b.needs_look(M2) and not b.needs_look(K), "... once; the other one does not")
+check(b.driver_for(M) is None and b.update_leds(M, [1] * 4) is True, "what is sent through the outdated object ...")
+b.wait_idle()
+check(mice.made["Mouse"].writes[-1] == [1] * 4 and M2.colors == [1] * 4, "... reaches the device as it is now")
+
+# changed while it was away
+usb(("/dev/hidraw1", 0x11, 1, "a"))
+mice.devices = {}
+b.refresh(only_changed=True)
+check([d.name for d in b.devices] == ["Keys"] and b.poll_notifications() is False, "unplugged: gone from the list")
+b.update_leds(M2, [8] * 4)
+mice.devices = {"Mouse": "/dev/hidraw12"}
+usb(("/dev/hidraw1", 0x11, 1, "a"), ("/dev/hidraw12", 0x22, 1, "d"))
+b.refresh(only_changed=True)
+check(
+    b.devices[1].colors == [8] * 4 and b.needs_look(b.devices[1]) and b.devices[1].index == 1,
+    "back under another path: it gets the newest look",
+)
+usb(("/dev/hidraw1", 0x11, 1, "a"), ("/dev/hidraw12", 0x22, 1, "d"), ("/dev/hidraw3", 0x99, 1, "e"))
+check(b.poll_notifications() is False, "a device of a maker no driver serves is none of our business")
+
+# a device that stops answering is looked for again, less and less often
+backend.TROUBLE_WAIT = (0.2, 30.0)
+gone = keys.made["Keys"]
+
+
+def vanished(_colors):
+    raise backend.DeviceGone("no such device")
+
+
+gone.set_colors = vanished
+b.update_leds(K, [2] * 4)
+b.wait_idle()
+check(b.poll_notifications() is True and "no such device" in b.take_error(), "a dead handle asks for a rescan")
+b.refresh(only_changed=True)
+K = b.devices[0]
+check(keys.probes == 2 and b.needs_look(K) and K.colors == [2] * 4, "it is opened again and gets its look")
+keys.made["Keys"].set_colors = vanished
+b.update_leds(K, [3] * 4)
+b.wait_idle()
+check(b.poll_notifications() is False, "failing again at once: wait a moment")
+time.sleep(0.25)
+check(b.poll_notifications() is True, "then look again")
+b.refresh(only_changed=True)
+K = b.devices[0]
+b.update_leds(K, [4] * 4)
+b.wait_idle()
+check(b.poll_notifications() is False and keys.made["Keys"].writes == [[4] * 4], "working again: no more rescans")
+
+
+def hiccup(_colors):
+    raise DeviceError("no answer")
+
+
+keys.made["Keys"].set_colors = hiccup
+b._trouble.clear()
+for i in range(3):
+    check(b.poll_notifications() is False, f"{i} missed answer(s) in a row: no reason to start over")
+    b.update_leds(K, [i] * 4)
+    b.wait_idle()
+check(b.poll_notifications() is True, "three in a row are one")
+
+# a driver that hangs in a write costs its own device, not the program
+hung = threading.Event()
+keys.made["Keys"].set_colors = lambda c: hung.wait(20)
+b.update_leds(K, [1] * 4)
+time.sleep(0.05)
+t0 = time.monotonic()
+left = b._let_go([keys.made["Keys"]], 0.3)
+check(left == ["Keys"] and time.monotonic() - t0 < 1.0, "a hanging device is let go of in time")
+check([d.name for d in b.devices] == ["Mouse"], "and the others stay")
+n_closed = len(keys.closed)
+hung.set()
+time.sleep(0.2)
+check(len(keys.closed) == n_closed + 1, "it is closed when it comes back")
+t0 = time.monotonic()
+b.shutdown()
+check(time.monotonic() - t0 < 1.0, "shutdown is quick")
 
 print("\nALL PASSED" if not fails else "\nFAILURES: " + str(fails))
 sys.exit(1 if fails else 0)

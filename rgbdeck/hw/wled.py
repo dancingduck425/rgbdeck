@@ -103,6 +103,7 @@ def _save_config():
 
 # ----------------------------------------------------------------------------- talking to a controller
 def _http(ip: str, path: str, body: Optional[dict] = None, port: Optional[int] = None) -> Optional[dict]:
+    import http.client
     import urllib.error  # here, not at the top: urllib.request drags in ssl and friends (about 5 MB)
     import urllib.request
 
@@ -110,10 +111,11 @@ def _http(ip: str, path: str, body: Optional[dict] = None, port: Optional[int] =
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {})
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:  # noqa: S310 - plain http to a LAN device
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # never through a system proxy
+        with opener.open(req, timeout=HTTP_TIMEOUT) as r:
             out = json.loads(r.read(65536) or b"{}")
             return out if isinstance(out, dict) else {}
-    except (OSError, ValueError, urllib.error.URLError):
+    except (OSError, ValueError, http.client.HTTPException):
         return None
 
 
@@ -135,7 +137,7 @@ def check(ip: str) -> Optional[_Info]:
         return None
     try:
         return _Info(ip, info)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, AttributeError):
         return None
 
 
@@ -177,11 +179,23 @@ _alive: Dict[str, _Info] = {}  # address -> details, as of the last check
 _checked_at = 0.0
 _checking = False
 _probed: frozenset = frozenset()
+_missed: Dict[str, int] = {}  # MAC -> checks in a row without an answer
+_shown: Dict[str, int] = {}  # MAC -> LED count the user chose (a rescan builds the drivers anew)
+_own: Dict[str, dict] = {}  # MAC -> what WLED was playing before a look was written over it
 
 
 def _refresh(search: bool = True, wait: float = 0.8):
     """Find out which controllers are there right now (blocks for up to a second or two)."""
     global _alive, _checked_at, _checking
+    try:
+        _refresh_now(search, wait)
+    finally:
+        with _state_lock:
+            _checking = False
+
+
+def _refresh_now(search: bool, wait: float):
+    global _alive, _checked_at
     cfg = _config()
     hosts = list(cfg["hosts"])
     if search:
@@ -200,7 +214,18 @@ def _refresh(search: bool = True, wait: float = 0.8):
                 _save_config()
                 log.info("found WLED %s at %s (%d LEDs)", info.name, ip, info.count)
     with _state_lock:
-        _alive, _checked_at, _checking = alive, time.monotonic(), False
+        for ip, info in _alive.items():
+            at = next((a for a, i in alive.items() if i.mac == info.mac), None)
+            if at is None:  # one missed answer is no absence: a busy controller takes its time
+                _missed[info.mac] = _missed.get(info.mac, 0) + 1
+                if _missed[info.mac] < 3 and ip in cfg["hosts"]:
+                    alive[ip] = info
+            else:
+                _missed.pop(info.mac, None)
+                if at != ip and ip in cfg["hosts"]:  # it has a new address: forget the old one
+                    cfg["hosts"].remove(ip)
+                    _save_config()
+        _alive, _checked_at = alive, time.monotonic()
 
 
 def fingerprint() -> frozenset:
@@ -212,7 +237,7 @@ def fingerprint() -> frozenset:
         due = time.monotonic() - _checked_at >= CHECK_INTERVAL and not _checking
         if due:
             _checking = True
-        now = frozenset(i.mac for i in _alive.values())
+        now = frozenset(f"{i.mac}@{i.ip}" for i in _alive.values())  # a new address needs a new driver
     if due:  # in the background: the hotplug poll runs on the UI timer
         threading.Thread(target=_refresh, name="rgbdeck-wled-check", daemon=True).start()
     return now
@@ -293,7 +318,10 @@ class WledStrip:
 
     def __init__(self, info: _Info, state: Optional[dict] = None):
         self._info = info
-        self._count = min(info.count, DEFAULT_SHOWN)
+        self._count = min(info.count, _shown.get(info.mac, DEFAULT_SHOWN))
+        seg = ((state or {}).get("seg") or [{}])[0]
+        if seg and not seg.get("frz"):
+            _own[info.mac] = {k: seg[k] for k in ("fx", "sx", "ix", "pal", "col") if k in seg}
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._live: Optional[List[int]] = None  # colours being streamed (None: WLED is on its own)
         modes = [
@@ -330,8 +358,11 @@ class WledStrip:
         """Show the strip as this many LEDs (1 .. its real count); they are spread over the real ones."""
         if zone_idx != 0:
             raise ValueError(f"zone {zone_idx} does not exist")
-        self._count = max(1, min(self._info.count, int(count)))
-        self._layout(self.device.colors)
+        self._count = _shown[self._info.mac] = max(1, min(self._info.count, int(count)))
+        old, n = self.device.colors, self._count
+        self._layout([old[i * len(old) // n] for i in range(n)])
+        if self._live is not None:
+            self._live = list(self.device.colors)
 
     def _physical(self, colors: List[int]) -> List[int]:
         total, n = self._info.count, self._count
@@ -361,10 +392,13 @@ class WledStrip:
         self.device.colors = colors
         if self.device.current_mode.value != V_DIRECT:
             return
-        if self._live is None:
-            self._post({"on": True})  # realtime colours do not show on a strip that is switched off
-        self._live = colors
+        switch_on, self._live = (
+            self._live is None,
+            colors,
+        )  # noted first: a silent controller costs one wait, not one per frame
         self._stream(colors)
+        if switch_on:
+            self._post({"on": True})
 
     def set_mode(self, mode: Mode, save: bool = False):  # noqa: ARG002 - see close()
         self.device.active_mode = mode.index
@@ -373,7 +407,10 @@ class WledStrip:
             self.set_colors(self.device.colors)
         else:
             self._live = None  # stop streaming: WLED takes over within REALTIME_TIMEOUT seconds
-            self._post({"on": mode.value != V_OFF})
+            body: dict = {"on": mode.value != V_OFF}
+            if mode.value == V_OWN:  # a look left behind by close() froze the segment
+                body["seg"] = {"id": 0, "frz": False, **_own.get(self._info.mac, {})}
+            self._post(body)
 
     def keepalive(self):
         if self._live is not None:
@@ -404,7 +441,7 @@ def probe() -> List[WledStrip]:
     with _state_lock:
         infos = list(_alive.values())
     found = [WledStrip(i, _http(i.ip, "/json/state")) for i in infos]
-    _probed = frozenset(i.mac for i in infos)
+    _probed = frozenset(f"{i.mac}@{i.ip}" for i in infos)
     return found
 
 

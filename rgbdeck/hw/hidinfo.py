@@ -16,6 +16,7 @@ class HidInfo:
     name: str
     interface: int  # USB interface number, -1 if unknown
     descriptor: bytes  # HID report descriptor (Windows: reconstructed per collection, concatenated)
+    instance: str = ""  # changes when the device is unplugged and plugged in again (Linux; "" if unknown)
 
 
 def parse_collections(desc: bytes) -> List[Tuple[int, int, Set[int]]]:

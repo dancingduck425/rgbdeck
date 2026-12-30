@@ -30,10 +30,10 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
-from typing import List, Optional, Tuple
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
 
 log = logging.getLogger("rgbdeck.automation")
 
@@ -148,6 +148,15 @@ function report(w) {
 workspace.windowActivated.connect(report);
 report(workspace.activeWindow);
 """
+KWIN_SCRIPT_NAME = "rgbdeck-focus"
+
+
+def _script_file() -> Path:
+    """Where the KWin script is written: always the same file, in a folder that belongs to the user."""
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    folder = Path(base) if base else Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "rgbdeck"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{KWIN_SCRIPT_NAME}.js"
 
 
 def _windows_foreground() -> str:
@@ -196,9 +205,9 @@ def _make_automation():
     from PySide6.QtCore import SLOT, ClassInfo, QObject, QTimer, Signal, Slot
 
     try:
-        from PySide6.QtDBus import QDBusConnection, QDBusInterface
+        from PySide6.QtDBus import QDBus, QDBusConnection, QDBusMessage, QDBusPendingCallWatcher
     except Exception:  # noqa: BLE001 - a build without QtDBus (Windows) has no bus to listen on
-        QDBusConnection = QDBusInterface = None
+        QDBus = QDBusConnection = QDBusMessage = QDBusPendingCallWatcher = None
 
     @ClassInfo({"D-Bus Interface": "org.rgbdeck.Focus"})
     class _FocusReceiver(QObject):
@@ -210,7 +219,7 @@ def _make_automation():
 
     class Automation(QObject):
         """host: command(text) -> reply (the Director's), snapshot() -> look, restore(look), blackout(reason, on),
-        flash(rgb)."""
+        flash(rgb), settle(seconds): wait until what was sent has reached the devices."""
 
         notified = Signal(str)
         status = Signal(str)
@@ -229,6 +238,8 @@ def _make_automation():
             self._focus = _FocusReceiver(self)
             self._focus.changed.connect(self.focus_changed)
             self._bus_ready = False
+            self._sleep_lock = None  # while held, the system waits a moment for us before it goes to sleep
+            self._calls: set = set()  # D-Bus calls on their way
             self.notified.connect(self._on_notification)
             self._timer = QTimer(self)
             self._timer.timeout.connect(self._tick)
@@ -251,23 +262,51 @@ def _make_automation():
             elif not want_notify and self._monitor is not None:
                 self._stop_monitor()
             self._watch_focus(True)  # also feeds the "recently in front" list for writing rules
-            if not cfg.get("away", False):
+            if cfg.get("away", False):
+                self._hold_sleep()
+            else:
+                self._sleep_lock = None
                 self.host.blackout("away", False)
+                self.host.blackout("sleep", False)
 
         def shutdown(self):
             self._timer.stop()
+            self._sleep_lock = None
             self._stop_monitor()
             self._watch_focus(False)
+
+        # ---- D-Bus without waiting ------------------------------------------------------
+        def _ask(self, bus, service: str, path: str, interface: str, method: str, args=(), then: Callable = None):
+            """Call a D-Bus method; then(arguments, error text) runs when the answer is here. Never blocks the
+            window: a desktop that is slow to answer (just after login) would freeze it."""
+            message = QDBusMessage.createMethodCall(service, path, interface, method)
+            message.setArguments(list(args))
+            call = QDBusPendingCallWatcher(bus.asyncCall(message, 10000), self)
+            self._calls.add(call)
+
+            def done(*_):
+                reply = call.reply()
+                self._calls.discard(call)
+                call.deleteLater()
+                if then is not None:
+                    failed = reply.type() == QDBusMessage.ErrorMessage
+                    then([] if failed else reply.arguments(), reply.errorMessage() if failed else "")
+
+            call.finished.connect(done)
 
         # ---- schedule + Windows polling -------------------------------------------------
         def _tick(self):
             now = dt.datetime.now()
-            for command in self.schedule.due(self._last_tick, now):
+            before, self._last_tick = self._last_tick, now
+            for command in self.schedule.due(before, now):
                 log.info("schedule: %s -> %s", command, self.host.command(command))
-            self._last_tick = now
+            if self._monitor is not None and self._monitor.poll() is not None:
+                self._monitor = None  # it ended by itself (the session bus went away and came back?)
+                self._start_monitor()
             if sys.platform == "win32" and not _hooks_off():
                 try:
-                    self.away_changed(_windows_locked())
+                    if self.cfg.get("away", False):
+                        self.away_changed(_windows_locked())
                     self.focus_changed(_windows_foreground())
                 except Exception:  # noqa: BLE001
                     log.debug("windows polling failed", exc_info=True)
@@ -300,6 +339,33 @@ def _make_automation():
         def sleep_changed(self, going: bool):
             if self.cfg.get("away", False):
                 self.host.blackout("sleep", bool(going))
+                if going:
+                    self.host.settle(2.0)
+                    self._sleep_lock = None  # the lights are off: the PC may go to sleep now
+                else:
+                    self._hold_sleep()
+
+        def _hold_sleep(self):
+            """Ask logind to wait for us before the PC goes to sleep (it waits five seconds at most). Without
+            this it can be asleep before the lights have been told anything."""
+            if QDBusConnection is None or sys.platform == "win32" or _hooks_off() or self._sleep_lock is not None:
+                return
+
+            def got(args, error):
+                if args and self.cfg.get("away", False):
+                    self._sleep_lock = args[0]  # closed when it is let go of
+                elif error:
+                    log.info("lights off before sleep may come too late: %s", error)
+
+            self._ask(
+                QDBusConnection.systemBus(),
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+                "Inhibit",
+                ("sleep", "RGB Deck", "Turning the lights off", "delay"),
+                got,
+            )
 
         # ---- notifications ----------------------------------------------------------------
         def _start_monitor(self):
@@ -312,7 +378,12 @@ def _make_automation():
             rule = "type='method_call',interface='org.freedesktop.Notifications',member='Notify'"
             try:
                 self._monitor = subprocess.Popen(
-                    [exe, "--session", rule], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+                    [exe, "--session", rule],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    encoding="utf-8",
+                    errors="replace",
                 )
             except OSError as e:
                 self.status.emit(f"Could not watch notifications: {e}")
@@ -321,13 +392,15 @@ def _make_automation():
 
             def read():
                 parser = NotifyParser()
-                for line in proc.stdout:
-                    app = parser.feed(line)
-                    if app is not None:
-                        try:
-                            self.notified.emit(app)
-                        except RuntimeError:
-                            return
+                with proc:  # closes the pipe and collects the ended process
+                    for line in proc.stdout:
+                        app = parser.feed(line)
+                        if app is not None:
+                            try:
+                                self.notified.emit(app)
+                            except RuntimeError:  # the window is gone
+                                proc.terminate()
+                                return
 
             threading.Thread(target=read, name="rgbdeck-notify", daemon=True).start()
 
@@ -351,29 +424,35 @@ def _make_automation():
             if sys.platform == "win32" or QDBusConnection is None or _hooks_off():
                 return
             bus = QDBusConnection.sessionBus()
+            kwin = ("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting")
             if on and self._kwin_script is None:
                 if not bus.registerService("org.rgbdeck.Focus"):
                     return  # another RGB Deck owns it
                 bus.registerObject("/Focus", self._focus, QDBusConnection.ExportAllSlots)
-                kwin = QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", bus)
-                if not kwin.isValid():
-                    self._kwin_script = -1  # not KDE Plasma: no source for the focused program
+                self._kwin_script = -1  # no source for the focused program (yet; on other desktops: at all)
+                try:
+                    script = _script_file()
+                    script.write_text(KWIN_SCRIPT)
+                except OSError as e:
+                    log.warning("cannot watch the focused program: %s", e)
                     return
-                with tempfile.NamedTemporaryFile("w", suffix=".js", prefix="rgbdeck-focus-", delete=False) as f:
-                    f.write(KWIN_SCRIPT)
-                kwin.call("unloadScript", "rgbdeck-focus")
-                reply = kwin.call("loadScript", f.name, "rgbdeck-focus")
-                args = reply.arguments()
-                self._kwin_script = int(args[0]) if args and isinstance(args[0], int) else -1
-                if self._kwin_script >= 0:
-                    QDBusInterface(
-                        "org.kde.KWin", f"/Scripting/Script{self._kwin_script}", "org.kde.kwin.Script", bus
-                    ).call("run")
+
+                def loaded(args, error):
+                    if error or not args or not isinstance(args[0], int) or args[0] < 0:
+                        log.info("the focused program is not known here (%s)", error or "KWin took no script")
+                        return
+                    if self._kwin_script is None:
+                        return  # switched off in the meantime
+                    self._kwin_script = args[0]
+                    self._ask(bus, "org.kde.KWin", f"/Scripting/Script{args[0]}", "org.kde.kwin.Script", "run")
+
+                # one left over from a copy that did not end properly goes first; the calls arrive in this order
+                self._ask(bus, *kwin, "unloadScript", (KWIN_SCRIPT_NAME,))
+                self._ask(bus, *kwin, "loadScript", (str(script), KWIN_SCRIPT_NAME), loaded)
             elif not on and self._kwin_script is not None:
-                if self._kwin_script >= 0:
-                    QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", bus).call(
-                        "unloadScript", "rgbdeck-focus"
-                    )
+                message = QDBusMessage.createMethodCall(*kwin, "unloadScript")
+                message.setArguments([KWIN_SCRIPT_NAME])
+                bus.call(message, QDBus.Block, 500)  # the program ends right after this: see it off
                 bus.unregisterObject("/Focus")
                 bus.unregisterService("org.rgbdeck.Focus")
                 self._kwin_script = None

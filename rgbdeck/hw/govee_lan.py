@@ -159,13 +159,21 @@ def set_settings(enabled: bool, manual: List[str], bluetooth: Optional[bool] = N
     return True
 
 
+_ending = False  # the program is closing: a scan still under way must not bring Bluetooth up again
+_shown: Dict[str, int] = {}  # light id -> LED count the user chose (a rescan builds the drivers anew)
+
+
 def shutdown():
     """Called by the backend when the program ends: hang up Bluetooth connections, stop the threads."""
+    global _ending
+    _ending = True
     govee_ble.stop()
 
 
 def _reset_for_tests():
-    global _cfg
+    global _cfg, _ending
+    _ending = False
+    _shown.clear()
     _lan.stop()
     govee_ble.stop()
     _ble_missed.clear()
@@ -196,13 +204,33 @@ def _reach(ip: str) -> str:
             s.recv(64)
         except socket.timeout:
             pass
-        return "quiet"
+        return "quiet" if _resolved(ip) else "unreachable"
     except (ConnectionRefusedError, ConnectionResetError):  # Linux / macOS, Windows
         return "refused"
     except OSError:
         return "unreachable"
     finally:
         s.close()
+
+
+def _resolved(ip: str, wait: float = 0.5) -> bool:
+    """Did any host answer for this address? One that is off never objects to a datagram; only the neighbour
+    table tells. True where that can't be known (an address behind a router, no table to read)."""
+    if not sys.platform.startswith("linux"):
+        table = _neighbors()
+        return not table or ip in table or not any(ipaddress.ip_address(ip) in n for n in _local_networks())
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            with open("/proc/net/arp") as f:
+                flags = [int(p[2], 16) for p in (line.split() for line in f.readlines()[1:]) if p and p[0] == ip]
+        except (OSError, ValueError, IndexError):
+            return True
+        if not flags or any(x & 0x2 for x in flags):  # ATF_COM: the hardware address is known
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def diagnose(ip: str, wait: float = 1.5) -> Tuple[str, str]:
@@ -305,7 +333,7 @@ def _neighbors() -> Dict[str, str]:
             with open("/proc/net/arp") as f:
                 for line in f.readlines()[1:]:
                     parts = line.split()
-                    if len(parts) >= 4 and parts[3] != "00:00:00:00:00:00":
+                    if len(parts) >= 4 and int(parts[2], 16) & 0x2 and parts[3] != "00:00:00:00:00:00":
                         out[parts[0]] = parts[3].lower()
         else:
             import re
@@ -384,7 +412,7 @@ def search_network(networks: Optional[List[ipaddress.IPv4Network]] = None, progr
     note_govee_hardware()
     with lan.cv:
         found = sorted((r.sku or "light", r.ip) for r in lan.lights.values() if r.last_seen >= t0)
-    answering = {ip for _sku, ip in found}
+    answering = {ip for _sku, ip in found} | set(lan.drop_moved())
     locked = [ip for ip in locked if ip not in answering]
     blind = [ip for ip in blind if ip not in answering]
     _save_config()
@@ -536,12 +564,16 @@ class _Lan:
         self.probed: frozenset = frozenset()
         self.reach: Dict[str, str] = {}  # address -> _reach() verdict, for addresses that are not answering scans
         self._reach_busy = False
+        self._tried = 0.0
 
     # ---- socket ------------------------------------------------------------------
     def start(self):
         with self.cv:
             if self.sock is not None:
-                return
+                if self.listening or time.monotonic() - self._tried < RESCAN_INTERVAL:
+                    return
+                self.sock.close()  # the port was taken: perhaps it is free by now
+            again, self._tried = self.sock is not None, time.monotonic()
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -551,11 +583,15 @@ class _Lan:
                 # Another program owns the port (Govee Desktop, Home Assistant ...): commands still go
                 # out, but no light can be discovered; lights added by address keep working.
                 self.listening = False
-                log.warning(
-                    "can't listen on UDP %d for Govee lights (%s): only lights added by address work", LISTEN_PORT, e
+                log.log(
+                    logging.DEBUG if again else logging.WARNING,
+                    "can't listen on UDP %d for Govee lights (%s): only lights added by address work",
+                    LISTEN_PORT,
+                    e,
                 )
             self.sock = s
-            threading.Thread(target=self._reader, args=(s,), name="rgbdeck-govee-rx", daemon=True).start()
+            if self.listening:  # answers only ever come to that port
+                threading.Thread(target=self._reader, args=(s,), name="rgbdeck-govee-rx", daemon=True).start()
 
     def stop(self):
         """Tests only: drop the socket and everything learned."""
@@ -610,7 +646,9 @@ class _Lan:
                     log.debug("scan failed: %s", e)
         cfg = _config()
         direct = (
-            {v.get("ip") for v in cfg["known"].values()} | set(cfg["manual"]) | {r.ip for r in self.lights.values()}
+            {v.get("ip") for v in cfg["known"].values()}
+            | set(cfg["manual"])
+            | {r.ip for r in list(self.lights.values())}
         )
         for ip in direct:
             if ip and _valid_ip(ip):
@@ -634,8 +672,29 @@ class _Lan:
                     self.reach.pop(ip, None)
                 else:
                     self.reach[ip] = _reach(ip)
+            self.drop_moved()
         finally:
             self._reach_busy = False
+
+    def drop_moved(self) -> List[str]:
+        """Take addresses off the list whose hardware (its MAC, noted by a search) now answers elsewhere."""
+        cfg = _config()
+        with self.cv:
+            now = time.monotonic()
+            here = {r.ip for r in self.lights.values() if r.last_seen and now - r.last_seen < GONE_AFTER}
+        if not any(ip in cfg["seen"] and ip not in here for ip in cfg["manual"]):
+            return []
+        table = _neighbors()
+        home = {table[ip] for ip in here if ip in table}
+        moved = [ip for ip in cfg["manual"] if ip not in here and cfg["seen"].get(ip) in home]
+        for ip in moved:
+            log.info("the Govee light noted at %s answers at another address now: old entry dropped", ip)
+            cfg["seen"].pop(ip, None)
+            self.reach.pop(ip, None)
+        if moved:
+            cfg["manual"] = [ip for ip in cfg["manual"] if ip not in moved]
+            _save_config()
+        return moved
 
     def _reader(self, s: socket.socket):
         while self.sock is s:
@@ -648,22 +707,28 @@ class _Lan:
                 time.sleep(0.05)
                 continue
             try:
-                msg = json.loads(data)["msg"]
-                cmd, body = msg["cmd"], msg["data"]
-            except (ValueError, KeyError, TypeError):
-                continue  # other traffic that happens to hit the port
-            if not isinstance(body, dict):
-                continue
-            if cmd == "scan":
-                self._scan_reply(body, addr[0])
-            elif cmd == "devStatus":
-                with self.cv:
-                    now = time.monotonic()
-                    self.status[addr[0]] = (now, body)
-                    for r in self.lights.values():
-                        if r.ip == addr[0]:
-                            r.last_seen = now
-                    self.cv.notify_all()
+                self._heard(data, addr[0])
+            except Exception:  # noqa: BLE001 - this thread is the only one listening and is never restarted
+                log.exception("odd datagram from %s", addr[0])
+
+    def _heard(self, data: bytes, src_ip: str):
+        try:
+            msg = json.loads(data)["msg"]
+            cmd, body = msg["cmd"], msg["data"]
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return  # other traffic that happens to hit the port
+        if not isinstance(body, dict):
+            return
+        if cmd == "scan":
+            self._scan_reply(body, src_ip)
+        elif cmd == "devStatus":
+            with self.cv:
+                now = time.monotonic()
+                self.status[src_ip] = (now, body)
+                for r in self.lights.values():
+                    if r.ip == src_ip:
+                        r.last_seen = now
+                self.cv.notify_all()
 
     def _scan_reply(self, body: dict, src_ip: str):
         dev_id = str(body.get("device") or "")
@@ -685,8 +750,16 @@ class _Lan:
             r.last_seen = time.monotonic()
             self.cv.notify_all()
         cfg = _config()
-        if cfg["known"].get(dev_id) != {"ip": ip, "sku": r.sku}:
-            cfg["known"][dev_id] = {"ip": ip, "sku": r.sku}
+        old = cfg["known"].get(dev_id) or {}
+        if old != {"ip": ip, "sku": r.sku}:
+            was = old.get("ip")
+            if was and was != ip:  # a new address from the router: what is noted about the old one moves along
+                if was in cfg["manual"]:
+                    cfg["manual"] = list(dict.fromkeys(ip if x == was else x for x in cfg["manual"]))
+                if was in cfg["seen"]:
+                    cfg["seen"][ip] = cfg["seen"].pop(was)
+                self.reach.pop(was, None)
+            cfg["known"] = {**cfg["known"], dev_id: {"ip": ip, "sku": r.sku}}  # others read it while we write
             _save_config()
 
     # ---- who is there ------------------------------------------------------------
@@ -769,6 +842,7 @@ class _LanLink:
     """One light reached through the LAN API."""
 
     kind = "lan"
+    failed = False
     confirm = True  # UDP: the settled state goes out a second time
     min_interval = MIN_SEND_INTERVAL
 
@@ -800,6 +874,17 @@ class _LanLink:
     def poll(self):
         self._send("devStatus", {})
 
+    def power_seen(self, asked: float = 0.0, wait: float = 0.0) -> Optional[Tuple[float, bool]]:
+        """(when, on) as the light last said itself; `wait` seconds at most for an answer to a poll sent at `asked`."""
+        status, ip = self._lan.status, self._light.ip
+        if wait:
+            self._lan.wait_until(time.monotonic() + wait, lambda: ip in status and status[ip][0] >= asked)
+        st = status.get(ip)
+        try:
+            return (st[0], bool(int(st[1]["onOff"]))) if st else None
+        except (KeyError, TypeError, ValueError):
+            return None
+
     def beliefs(self, since: float) -> Optional[Tuple[bool, int]]:
         st = self._lan.status.get(self._light.ip)
         if not st or st[0] <= since + 0.05:
@@ -820,18 +905,22 @@ class _BleLink:
     def __init__(self, link, model):
         self._link, self._model = link, model
         self.where = f"Bluetooth light ({link.name})"
+        self.failed = False  # packets were lost since the driver last looked
 
     def _send(self, *packets: bytes):
         if not self._link.send(list(packets)):
             log.debug("Bluetooth %s: packets not delivered", self._link.name)
+            self.failed = True
 
     def power(self, on: bool):
         self._send(govee_ble.checksum(bytes([0x33, 0x01, int(on)])))
+        self._link.power = bool(on)  # the polls ask for power and brightness in turn: don't keep the older one
 
     def brightness(self, percent: int):
         # segmented lights count in percent, the older single-colour protocol in 1..254
         value = percent if self._model.segments else max(1, percent * 254 // 100)
         self._send(govee_ble.checksum(bytes([0x33, 0x04, value])))
+        self._link.brightness = value
 
     def color(self, rgb: Tuple[int, int, int]):
         if self._model.segments:
@@ -853,6 +942,10 @@ class _BleLink:
 
     def poll(self):
         pass  # the transport asks for power and brightness every couple of seconds by itself
+
+    def power_seen(self, asked: float = 0.0, wait: float = 0.0) -> Optional[Tuple[float, bool]]:  # noqa: ARG002
+        ln = self._link
+        return None if ln.power is None else (ln.status_at, ln.power)
 
     def beliefs(self, since: float) -> Optional[Tuple[bool, int]]:
         ln = self._link
@@ -886,9 +979,13 @@ class _BleLink:
 
 
 # ----------------------------------------------------------------------------- driver
+ASK_EVERY = 5.0  # seconds between questions whether a light is still on while frames are streamed to it
+
+
 class GoveeLight:
     keeps_state = True  # the light remembers colour, scene and power by itself: nothing to store on close
     follows_typing = True  # the app may pulse it along with a keyboard's typing effect
+    knows_passing = True  # set_colors() takes `passing`: a frame of an animation or a typing effect
 
     def __init__(self, link, light: _Light, status: Optional[dict] = None):
         self._link, self._light = link, light
@@ -900,14 +997,19 @@ class GoveeLight:
             self._max = self._physical
         else:
             self._max = 1 if known else UNKNOWN_MODEL_SEGMENTS
-        self._count = self._physical or 1
+        self._count = max(1, min(self._max, _shown.get(light.id, self._physical or 1)))
         self._cv = threading.Condition()
         self._tx = threading.Lock()  # held while packets for one state go out
         self._force = False  # next colour update repeats every segment
         self._want: Optional[tuple] = None  # newest state not sent yet
         self._last_want: Optional[tuple] = None
+        self._passing = self._last_passing = False  # whether that state is just a frame in passing
+        self._unsure = False  # power / brightness went out, but not a second time yet
+        self._power_tx = 0.0  # when they last did
+        self._asked = 0.0  # when the light was last asked whether it is on, for the sake of passing frames
         self._last_tx = 0.0
         self._confirm_at: Optional[float] = None
+        self._loose: Optional[float] = None  # when the first update went out that has not been repeated in full yet
         self._closed = False
         self._on: Optional[bool] = None  # what the light is believed to be doing
         self._bri: Optional[int] = None
@@ -1011,7 +1113,7 @@ class GoveeLight:
         if zone_idx != 0:
             raise ValueError(f"zone {zone_idx} does not exist")
         with self._tx, self._cv:
-            self._count = max(1, min(self._max, int(count)))
+            self._count = _shown[self._light.id] = max(1, min(self._max, int(count)))
             self._layout(self.device.colors)
             self._force = True
 
@@ -1021,10 +1123,13 @@ class GoveeLight:
         return [s for s in range(total) if s * self._count // total == led]
 
     # ---- what the app asks for ----------------------------------------------------
-    def set_colors(self, colors: List[int]):
+    def set_colors(self, colors: List[int], passing: bool = False):
+        """passing: a frame of an animation or a typing effect, not a look somebody chose. Such a frame never
+        switches the light on or changes its brightness: when the light was switched off or dimmed with the phone
+        or a remote, it stays that way."""
         colors = (list(colors) + [0] * self._count)[: self._count]
         self.device.colors = colors
-        self._request(("direct", colors))
+        self._request(("direct", colors), passing=passing)
 
     def set_mode(self, mode: Mode, save: bool = False):  # noqa: ARG002 - the light always keeps its state
         self.device.active_mode = mode.index
@@ -1054,17 +1159,18 @@ class GoveeLight:
                 self._transmit(final, full=True)
 
     # ---- sender ---------------------------------------------------------------------
-    def _request(self, want: tuple, fresh: bool = False):
+    def _request(self, want: tuple, fresh: bool = False, passing: bool = False):
         with self._cv:
             if self._closed:
                 return
             if fresh:
                 self._force = True
+            self._passing = passing and (self._want is None or self._passing)  # a chosen look still waiting counts
             self._want = want
             self._cv.notify_all()
 
-    def _next_job(self) -> Optional[Tuple[tuple, bool]]:
-        """Block until there is something to send: (state, full). None when the driver was closed."""
+    def _next_job(self) -> Optional[Tuple[tuple, bool, bool]]:
+        """Block until there is something to send: (state, full, passing). None when the driver was closed."""
         with self._cv:
             while not self._closed:
                 now = time.monotonic()
@@ -1076,14 +1182,14 @@ class GoveeLight:
                     want, self._want = self._want, None
                     if self._force:
                         self._force, self._sent = False, None
-                    return want, False
+                    return want, False, self._passing
                 if self._confirm_at is not None:
                     if now < self._confirm_at:
                         self._cv.wait(self._confirm_at - now)
                         continue
                     self._confirm_at = None
                     if self._last_want is not None:
-                        return self._last_want, True  # in case a datagram was lost
+                        return self._last_want, True, self._last_passing  # in case a datagram was lost
                     continue
                 self._cv.wait()
         return None
@@ -1093,16 +1199,45 @@ class GoveeLight:
             job = self._next_job()
             if job is None:
                 return
-            want, full = job
+            want, full, passing = job
+            if passing and not self._lit():
+                continue
+            # updates that keep coming never settle: repeat everything once, two seconds into the stream
+            mid = self._link.confirm and self._loose is not None and time.monotonic() - self._loose >= 2.0
+            self._link.failed = False
             with self._tx:  # not under _cv: over Bluetooth a many-coloured state takes a second to deliver
-                self._transmit(want, full)
+                self._transmit(want, full or mid, passing)
                 if full:
                     self._link.poll()
             with self._cv:
                 self._last_tx = time.monotonic()
+                if full:
+                    self._loose = None
+                elif mid:
+                    self._loose = math.inf
+                elif self._loose is None:
+                    self._loose = self._last_tx
                 if not full:
-                    self._last_want = want
+                    self._last_want, self._last_passing = want, passing
+                if self._link.failed:  # lost with the Bluetooth connection: everything again once it is back
+                    self._on = self._bri = self._sent = None
+                    self._confirm_at = self._last_tx + 1.0
+                elif not full:
                     self._confirm_at = self._last_tx + CONFIRM_DELAY if self._link.confirm else None
+
+    def _lit(self) -> bool:
+        """Is the light on? Asked when a frame in passing comes along, every few seconds at most."""
+        now = time.monotonic()
+        wait = 0.0
+        if now - self._asked >= ASK_EVERY:
+            self._asked = now
+            self._link.poll()
+            if now - self._last_tx > 1.0:  # the first frame in a while can wait for the answer, a stream goes on
+                wait = 0.08
+        seen = self._link.power_seen(self._asked, wait)
+        if seen is not None and seen[0] > self._power_tx + 0.3:  # said after what we last told it had arrived
+            return seen[1]
+        return self._on is not False
 
     def _refresh_beliefs(self):
         """A status that arrived after our last command says what the light really does (the Govee app or a
@@ -1111,20 +1246,28 @@ class GoveeLight:
         if seen is not None:
             self._on, self._bri = seen
 
-    def _transmit(self, want: tuple, full: bool):
+    def _transmit(self, want: tuple, full: bool, passing: bool = False):
         """Turn a wanted state into datagrams. full=True repeats everything; otherwise only what changed."""
         self._refresh_beliefs()
         link = self._link
         kind = want[0]
+        # a frame in passing leaves power and brightness alone, except to repeat what the look before it asked for
+        leave = passing and not (full and self._unsure)
 
         def power(on: bool):
+            if leave:
+                return
             if full or self._on is not on:
                 link.power(on)
+                self._power_tx, self._unsure = time.monotonic(), not full
             self._on = on
 
         def brightness(value: int):
+            if leave and self.model.rgb:  # (without colours the level is all a frame can change)
+                return
             if self.model.brightness and (full or self._bri != value):
                 link.brightness(value)
+                self._power_tx, self._unsure = time.monotonic(), not full  # some lights wake up on this
             self._bri = value
 
         if kind == "off":
@@ -1140,7 +1283,10 @@ class GoveeLight:
             brightness(want[2])
             self._sent = None
         else:
-            self._transmit_colors(want[1], full, power, brightness)
+            colors = want[1]
+            if passing and not any(colors):
+                colors = [0x010101] * len(colors)  # the dark moment of an animation is not "off"
+            self._transmit_colors(colors, full, power, brightness)
 
     def _transmit_colors(self, colors: List[int], full: bool, power, brightness):
         link = self._link
@@ -1191,7 +1337,7 @@ def _ble_wanted(advert) -> bool:
 
 def _ble_start() -> bool:
     cfg = _config()
-    return bool(cfg["enabled"] and cfg["bluetooth"] and govee_ble.start(_ble_wanted))
+    return bool(not _ending and cfg["enabled"] and cfg["bluetooth"] and govee_ble.start(_ble_wanted))
 
 
 def _ble_pending() -> bool:

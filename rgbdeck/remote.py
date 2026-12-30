@@ -70,13 +70,14 @@ input[type=color]{width:100%;height:46px;border:0;border-radius:10px;background:
 <script>
 const K = new URLSearchParams(location.search).get("k") || "";
 const $ = id => document.getElementById(id);
-let busy = false;
+let busy = false, down = false;
 async function state(){
   try{
     const r = await fetch("api/state?k=" + encodeURIComponent(K));
     if(!r.ok) throw new Error(r.status == 403 ? "This link is not valid any more. Open the one shown in RGB Deck's settings." : "RGB Deck answered " + r.status);
     show(await r.json());
-  }catch(e){ $("msg").textContent = e.message || "RGB Deck is not reachable"; }
+    if(down){ down = false; $("msg").textContent = ""; }
+  }catch(e){ down = true; $("msg").textContent = e instanceof TypeError ? "RGB Deck is not reachable" : e.message; }
 }
 async function act(cmd){
   try{
@@ -104,7 +105,6 @@ function show(s){
   chips($("presets"), s.presets.map(p => [p, p]), s.preset, p => "preset " + p);
   if(!s.presets.length) $("presets").textContent = "No presets saved yet";
   chips($("anims"), [[null, "Off"]].concat(s.animations.map(a => [a.kind, a.name])), s.animation, k => "animate " + (k || "off"));
-  $("msg").textContent = "";
 }
 $("power").onclick = () => act("toggle");
 $("bright").oninput = () => { busy = true; $("bv").textContent = $("bright").value + " %"; };
@@ -177,6 +177,7 @@ class Remote:
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "RGBDeck"
+            timeout = 15  # a phone that falls asleep in the middle of a request must not hold a thread for ever
             sys_version = ""
 
             def log_message(self, fmt, *args):
@@ -253,6 +254,13 @@ class Remote:
 
     def stop(self):
         server, self._server = self._server, None
-        if server is not None:
-            server.shutdown()
-            server.server_close()
+        if server is None:
+            return
+        end = threading.Thread(target=server.shutdown, name="rgbdeck-remote-end", daemon=True)
+        end.start()
+        try:  # the server looks up only twice a second: a visitor wakes it at once
+            socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+        except OSError:
+            pass
+        end.join(1.0)
+        server.server_close()

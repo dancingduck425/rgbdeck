@@ -33,6 +33,7 @@ Protocol (ported from OpenRGB, GPL-2.0-or-later, Controllers/RazerController/):
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
@@ -40,6 +41,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from rgbdeck.models import (
     Device,
     DeviceError,
+    DeviceGone,
     Mode,
     Zone,
     NO_LED,
@@ -81,6 +83,7 @@ USB_IDS: List[Tuple[int, int]] = [(VID, pid) for pid in DEVICES]
 PKT = 91
 ARG = 9  # offset of arguments[0]
 MIN_GAP = 0.001  # minimum spacing between two feature reports
+QUIET = 2.0  # seconds a wireless device that does not react is left alone
 
 # RazerController.h enums
 DEVICE_MODE_HARDWARE, DEVICE_MODE_SOFTWARE = 0x00, 0x03
@@ -109,7 +112,12 @@ LAYOUT_TYPE_ANSI, LAYOUT_TYPE_ISO, LAYOUT_TYPE_JIS, LAYOUT_TYPE_QWERTZ, LAYOUT_T
     EFF_FIRE,
 ) = range(10)
 DURATION_SHORT, DURATION_MEDIUM, DURATION_LONG = 1, 2, 3
-STATUS_NEW, STATUS_BUSY, STATUS_SUCCESS = 0x00, 0x01, 0x02
+STATUS_NEW, STATUS_BUSY, STATUS_SUCCESS, STATUS_TIMEOUT = (
+    0x00,
+    0x01,
+    0x02,
+    0x04,
+)  # timeout: the mouse behind a receiver sleeps
 
 # RGBController_Razer.h mode values
 M_DIRECT, M_OFF, M_STATIC, M_BREATHING, M_SPECTRUM, M_WAVE, M_REACTIVE, M_STARLIGHT, M_RIPPLE, M_FIRE = range(10)
@@ -352,6 +360,7 @@ class RazerDevice:
         self.hid = hid
         self.pid = pid
         self.path = path
+        self.io_key = path  # a dongle and the mouse behind it are two drivers on one device: they take turns
         self.entry = entry or DEVICES[pid]
         self.transaction_id = self.entry["transaction_id"]
         self.report_index = 0x07 if pid in REPORT_INDEX_07_PIDS else 0x00
@@ -362,9 +371,13 @@ class RazerDevice:
         self.wait_for_response = wait_for_response  # device reached through a wireless receiver
         self.effects: Optional[Set[int]] = None  # firmware effect list, None = not available
         self._last_send = 0.0
+        self._quiet_until = 0.0
+        self._missed = False  # it was asleep when it was told what to show
         self._led_pos: List[int] = []  # device-matrix cell (row*cols+col) of each LED
-        if pid in KEEPALIVE_PIDS:
+        self.needs_keepalive = pid in KEEPALIVE_PIDS  # its lights go out if nobody talks to it
+        if self.needs_keepalive or wait_for_response:
             self.keepalive = self._keepalive  # picked up by the backend's keepalive timer
+            self.keepalive_interval = 1.0 if self.needs_keepalive else QUIET
         try:
             if pid in SOFTWARE_MODE_PIDS:
                 self._set_device_mode(DEVICE_MODE_SOFTWARE)
@@ -375,10 +388,10 @@ class RazerDevice:
             if self.entry["device_type"] in ("KEYBOARD", "LAPTOP", "KEYPAD"):
                 layout_type, layout_name, variant = self._get_keyboard_info()
                 description = f"Razer keyboard, {layout_name}, {variant}"
-        except DeviceError:
+            self.device = self._build_device(name or self.entry["name"], description, version, serial, layout_type)
+        except Exception:
             self.hid.close()
             raise
-        self.device = self._build_device(name or self.entry["name"], description, version, serial, layout_type)
 
     # ---- report plumbing -------------------------------------------------------------------------------------
     def _report(self, command_class: int, command_id: int, data_size: int) -> bytearray:
@@ -394,9 +407,14 @@ class RazerDevice:
     def _matches(self, resp: bytes, req: bytes) -> bool:
         return resp[2] == req[2] and resp[7] == req[7] and resp[8] == req[8]
 
-    def _send(self, report: bytearray):
+    def _send(self, report: bytearray) -> bool:
         """razer_usb_send: fill in the crc, send the feature report, and when talking through a receiver poll
-        until the relayed command has completed (the receiver drops anything sent while it is busy)."""
+        until the relayed command has completed (the receiver drops anything sent while it is busy). False: the
+        device behind the receiver does not react; it is not asked again for a moment, so that an animation does
+        not wait a tenth of a second for it with every report."""
+        if self.wait_for_response and time.monotonic() < self._quiet_until:
+            self._missed = True
+            return False
         report[89] = razer_crc(report)
         gap = MIN_GAP - (time.monotonic() - self._last_send)
         if gap > 0:
@@ -411,7 +429,18 @@ class RazerDevice:
                 except DeviceError:
                     break
                 if self._matches(resp, report) and resp[1] not in (STATUS_NEW, STATUS_BUSY):
-                    break
+                    if resp[1] != STATUS_TIMEOUT:
+                        break
+                    self._gone_quiet()
+                    return False
+            else:
+                self._gone_quiet()
+                return False
+        return True
+
+    def _gone_quiet(self):
+        self._quiet_until = time.monotonic() + QUIET
+        self._missed = True
 
     def _receive(self) -> bytes:
         return self.hid.get_feature(self.report_index, PKT)
@@ -420,23 +449,36 @@ class RazerDevice:
         """razer_usb_query: send up to 3 times, accept only a finished reply to this very command."""
         for _send_attempt in range(3):
             time.sleep(0.002)
-            self._send(report)
+            if not self._send(report):
+                return None
             for _read_attempt in range(25):
                 time.sleep(0.002)
-                resp = self._receive()
+                try:
+                    resp = self._receive()
+                except DeviceGone:
+                    raise
+                except DeviceError:
+                    continue  # one read in a while fails while the device is busy
                 if self._matches(resp, report) and resp[1] not in (STATUS_NEW, STATUS_BUSY):
                     return resp
         return None
 
     def _get(self, report: bytearray, settle: float = 0.005) -> bytes:
         """The simple get pattern of razer_get_firmware & co (send, short wait, read back), falling back to the
-        matching query when another program's reply was in the buffer."""
+        matching query when that was too early, or another program's reply was in the buffer. All zeros if there is no
+        answer at all."""
         time.sleep(0.002)
-        self._send(report)
+        if not self._send(report):
+            return bytes(PKT)
         time.sleep(settle)
-        resp = self._receive()
-        if not self._matches(resp, report):
-            resp = self._query(report) or resp
+        try:
+            resp = self._receive()
+        except DeviceGone:
+            raise
+        except DeviceError:
+            resp = bytes(PKT)
+        if not self._matches(resp, report) or resp[1] in (STATUS_NEW, STATUS_BUSY):
+            resp = self._query(report) or bytes(PKT)
         return resp
 
     # ---- queries ---------------------------------------------------------------------------------------------
@@ -504,8 +546,18 @@ class RazerDevice:
 
     def _keepalive(self):
         """Blade 14 (2021/2022) lighting times out unless something talks to it regularly; a device-mode query
-        is enough (RazerController::KeepaliveThreadFunction)."""
-        self._get_device_mode()
+        is enough (RazerController::KeepaliveThreadFunction). A wireless device that was asleep when it was told
+        what to show is told again."""
+        if self.needs_keepalive:
+            self._get_device_mode()
+        self._catch_up()
+
+    def _catch_up(self) -> bool:
+        """Send the whole look again if some of it was missed. True: done, colors included."""
+        if not self._missed or time.monotonic() < self._quiet_until:
+            return False
+        self.set_mode(self.device.current_mode)
+        return True
 
     # ---- device model ----------------------------------------------------------------------------------------
     def _supports(self, effect: int) -> bool:
@@ -521,7 +573,9 @@ class RazerDevice:
 
     def _build_device(self, name: str, description: str, version: str, serial: str, layout_type: int) -> Device:
         zones, led_names = self._build_zones(layout_type)
-        B = MODE_FLAG_HAS_BRIGHTNESS
+        # the oldest devices are told a color and an effect per light: no brightness, no second or random color
+        B = MODE_FLAG_HAS_BRIGHTNESS if self._has_brightness() else 0
+        plain = bool(self._custom_leds())
         bmax = self.max_brightness
         modes: List[Mode] = []
 
@@ -546,9 +600,9 @@ class RazerDevice:
             add(
                 "Breathing",
                 M_BREATHING,
-                MODE_FLAG_HAS_MODE_SPECIFIC_COLOR | MODE_FLAG_HAS_RANDOM_COLOR | B,
+                MODE_FLAG_HAS_MODE_SPECIFIC_COLOR | (0 if plain else MODE_FLAG_HAS_RANDOM_COLOR) | B,
                 colors_min=1,
-                colors_max=2,
+                colors_max=1 if plain else 2,
                 color_mode=MODE_COLORS_MODE_SPECIFIC,
                 colors=[DEFAULT_COLOR],
             )
@@ -653,7 +707,8 @@ class RazerDevice:
         # writing a frame switches the device to its custom-frame effect, so only do it in Direct mode
         if self.device.current_mode.color_mode != MODE_COLORS_PER_LED:
             return
-        self._write_frame(colors)
+        if not self._catch_up():
+            self._write_frame(colors)
 
     def _write_frame(self, colors: List[int]):
         """RazerController::SetLEDs: one custom-frame row per report, then select the custom effect."""
@@ -757,6 +812,9 @@ class RazerDevice:
     def _custom_leds(self) -> List[int]:
         return CUSTOM_LEDS.get(self.pid, []) if self.matrix_type == MATRIX_CUSTOM else []
 
+    def _has_brightness(self) -> bool:
+        return self._is_standard() or self.matrix_type == MATRIX_EXTENDED
+
     def _set_brightness(self, brightness: int):
         brightness = max(0, min(self.max_brightness, brightness))
         if self._is_standard():
@@ -835,6 +893,7 @@ class RazerDevice:
         """RGBController_Razer::DeviceUpdateMode.  Razer's software-mode effects are never written to flash
         (OpenRGB always sends RAZER_STORAGE_NO_SAVE), so `save` is ignored."""
         self.device.active_mode = mode.index
+        self._quiet_until, self._missed = 0.0, False
         rgb = [u32_to_rgb(c) for c in mode.colors]
         first = rgb[0] if rgb else (0, 0, 0)
         speed = max(DURATION_SHORT, min(DURATION_LONG, mode.speed or DURATION_MEDIUM))
@@ -912,6 +971,10 @@ def node_matches(info: HidInfo, rules: list) -> bool:
     return False
 
 
+def detect_rules(entry: dict, platform: str = sys.platform) -> list:
+    return entry.get("detect_windows") if platform == "win32" and "detect_windows" in entry else entry["detect"]
+
+
 def probe() -> List[RazerDevice]:
     found: List[RazerDevice] = []
     try:
@@ -921,7 +984,7 @@ def probe() -> List[RazerDevice]:
         return found
     for info in infos:
         entry = DEVICES.get(info.pid)
-        if entry is None or not node_matches(info, entry["detect"]):
+        if entry is None or not node_matches(info, detect_rules(entry)):
             continue
         try:
             drv = RazerDevice(HidDevice(info.path), info.pid, info.path, entry)

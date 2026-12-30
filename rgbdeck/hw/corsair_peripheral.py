@@ -248,6 +248,7 @@ V1_HW_COLOR_PULSE, V1_HW_COLOR_SHIFT, V1_HW_COLOR_WAVE, V1_HW_RAINBOW_WAVE = 0x0
 V1_HW_RAIN, V1_HW_SPIRAL, V1_HW_TYPE_KEY, V1_HW_TYPE_RIPPLE, V1_HW_VISOR = 0x06, 0x02, 0x08, 0x09, 0x05
 V1_HW_SPEED_MIN, V1_HW_SPEED_MAX, V1_HW_BRIGHT_MIN, V1_HW_BRIGHT_MAX = 1, 3, 0, 3
 V1_FW_INFO_MAX_ATTEMPTS = 10
+V1_FW_INFO_LIMIT_S = 4.0  # the backend gives this whole module 10 s: one silent device must not use them up
 V1_HW_MODE_PIDS = {0x1B49, 0x1B55}  # K70 RGB MK.2 and MK.2 Low Profile (Detect.cpp)
 TYPE_KEYBOARD, TYPE_MOUSE, TYPE_MOUSEMAT, TYPE_HEADSET_STAND = "Keyboard", "Mouse", "Mousemat", "Headset Stand"
 
@@ -712,6 +713,8 @@ def _build_device(
 class CorsairLegacy:
     """CorsairPeripheralController.cpp: K55/K65/K68/K70/K95/Strafe keyboards, RGB mice, MM800, ST100."""
 
+    resets_on_close = True  # close() hands the lights back to the device
+
     def __init__(self, path: str, pid: int, name: str, hid: Optional[HidDevice] = None):
         self.hid = hid or HidDevice(path)
         self.usb_pid = pid
@@ -777,25 +780,29 @@ class CorsairLegacy:
     def _read_firmware_info(self):
         """ReadFirmwareInfo(): 0x0E 0x01 query, retried up to 10 x 1 s; feature-report fallback."""
         buf, offset = bytes(PKT), 0
+        deadline = time.monotonic() + V1_FW_INFO_LIMIT_S
         for attempt in range(V1_FW_INFO_MAX_ATTEMPTS):
             query = bytes(_pkt(0x00, CMD_READ, PROP_FIRMWARE_INFO))
             self.hid.write(query)
             reply = self.hid.read(PKT, 1.0)
             offset = 0
             if not reply:
-                self.hid.send_feature(query)
-                reply = self.hid.get_feature(0, PKT)
-                offset = 1
+                try:
+                    self.hid.send_feature(query)
+                    reply = self.hid.get_feature(0, PKT)
+                    offset = 1
+                except DeviceError as e:  # not ready yet, or no feature reports at all: ask again
+                    log.debug("%s firmware info by feature report: %s", self.name, e)
+                    reply = b""
             buf = bytes(reply) + bytes(PKT)
             dev_type = buf[0x14 + offset]
             log.debug(
                 "%s firmware info attempt %d/%d: type %02X", self.name, attempt + 1, V1_FW_INFO_MAX_ATTEMPTS, dev_type
             )
-            if dev_type in (0xC0, 0xC1, 0xC2):
+            if dev_type in (0xC0, 0xC1, 0xC2) or time.monotonic() > deadline:
                 break
         dev_type = buf[0x14 + offset]
         if dev_type == 0xC0:
-            pid = (buf[0x0E] << 8) | buf[0x0F]
             self.logical_layout = {
                 0x1B2D: TYPE_K95_PLAT,
                 0x1B11: TYPE_K95,
@@ -807,7 +814,7 @@ class CorsairLegacy:
                 0x1B55: TYPE_K70_MK2,
                 0x1B48: TYPE_K70_MK2,
                 0x1B4F: TYPE_K68,
-            }.get(pid, TYPE_NORMAL)
+            }.get(self.usb_pid, TYPE_NORMAL)
             layout = buf[0x17 + offset]
             self.physical_layout = (
                 layout
@@ -819,8 +826,7 @@ class CorsairLegacy:
             self.type = TYPE_MOUSE
             self._special_function_control()
         elif dev_type == 0xC2:
-            pid = (buf[0x0F] << 8) | buf[0x0E]
-            self.type = TYPE_HEADSET_STAND if pid == 0x0A34 else TYPE_MOUSEMAT
+            self.type = TYPE_HEADSET_STAND if self.usb_pid == 0x0A34 else TYPE_MOUSEMAT
             self._special_function_control()
         else:
             return
@@ -1380,6 +1386,9 @@ def _xt_modes() -> List[Mode]:
 
 
 class CorsairK55ProXT:
+    resets_on_close = True  # close() hands the lights back to the device
+    _sent = False  # nothing shown yet: device.colors is only a placeholder, not to be sent by keepalive()
+
     def __init__(self, path: str, pid: int, name: str, hid: Optional[HidDevice] = None):
         self.hid = hid or HidDevice(path)
         self.bank = [bytearray(XT_COLOR_BANK) for _ in range(3)]
@@ -1406,6 +1415,8 @@ class CorsairK55ProXT:
         self.hid.write(bytes(_pkt(0x00, 0x08, 0x0D, 0x00, 0x01)))
 
     def set_colors(self, colors: List[int]):
+        self._sent = True
+        self.hid.drain()  # the answers are not read; the Windows backend would keep every one of them
         colors = list(colors)[: len(XT_IDS)]
         for idx, c in enumerate(colors):
             r, g, b = u32_to_rgb(c)
@@ -1474,7 +1485,7 @@ class CorsairK55ProXT:
 
     def keepalive(self):
         """The PRO XT falls back to its rainbow after ~1 min without traffic in software mode."""
-        if self.device.active_mode == 0 and time.monotonic() - self.last_update > XT_KEEPALIVE_S:
+        if self._sent and self.device.active_mode == 0 and time.monotonic() - self.last_update > XT_KEEPALIVE_S:
             self.set_colors(self.device.colors)
 
     def close(self):
@@ -1582,6 +1593,9 @@ def _mini_layout() -> Tuple[List[str], List[int], List[List[int]]]:
 
 
 class CorsairK65Mini:
+    resets_on_close = True  # close() hands the lights back to the device
+    _sent = False  # nothing shown yet: device.colors is only a placeholder, not to be sent by keepalive()
+
     def __init__(self, path: str, pid: int, name: str, hid: Optional[HidDevice] = None):
         self.hid = hid or HidDevice(path)
         self.last_update = time.monotonic()
@@ -1608,6 +1622,8 @@ class CorsairK65Mini:
         self.hid.write(bytes(_pkt(0x00, MINI_WRITE, 0x0D, 0x01, 0x22, size=MINI_PKT)))
 
     def set_colors(self, colors: List[int]):
+        self._sent = True
+        self.hid.drain()  # the answers are not read; the Windows backend would keep every one of them
         colors = list(colors)[: len(self.positions)]
         buf = _pkt(0x00, MINI_WRITE, 0x06, 0x01, 0x73, 0x01, 0x00, 0x00, 0x12, size=MINI_PKT)
         for i, c in enumerate(colors):
@@ -1621,10 +1637,14 @@ class CorsairK65Mini:
         self.device.active_mode = mode.index  # direct only; DeviceUpdateMode() is empty upstream
 
     def keepalive(self):
-        if time.monotonic() - self.last_update > MINI_KEEPALIVE_S:
+        if self._sent and time.monotonic() - self.last_update > MINI_KEEPALIVE_S:
             self.set_colors(self.device.colors)
 
     def close(self):
+        try:
+            self.hid.write(bytes(_pkt(0x00, MINI_WRITE, 0x01, 0x03, 0x00, 0x01, size=MINI_PKT)))  # hardware mode
+        except DeviceError:
+            pass
         self.hid.close()
 
 
@@ -2246,6 +2266,9 @@ class KeyboardLayout:
 class CorsairV2:
     """CorsairPeripheralV2Controller + V2HW/V2SW controllers: block-write direct mode."""
 
+    resets_on_close = True  # close() hands the lights back to the device
+    _sent = False  # nothing shown yet: device.colors is only a placeholder, not to be sent by keepalive()
+
     def __init__(self, path: str, pid: int, name: str, hid: Optional[HidDevice] = None, flavour: str = "hw"):
         self.hid = hid or HidDevice(path)
         self.usb_pid = pid
@@ -2254,6 +2277,7 @@ class CorsairV2:
         self.write_cmd = V2_WRITE_WIRED
         self.light_ctrl = V2_LIGHT_CTRL2
         self.skip_reads = False
+        self._silent = 0  # transactions in a row without an answer (wireless device asleep or switched off)
         self.last_update = time.monotonic()
         try:
             self.dev = self._identify()
@@ -2277,7 +2301,8 @@ class CorsairV2:
         return bytes(PKT)
 
     def _get_address(self, address: int) -> int:
-        r = self._xfer(V2_CMD_GET, address)
+        self.hid.write(bytes(_pkt(0x00, self.write_cmd, V2_CMD_GET, address)))
+        r = bytes(self.hid.read(PKT, V2_TIMEOUT) or b"") + bytes(PKT)  # read even where skip_reads is set, as upstream
         if r[2] > 0:
             log.debug("%s: GetAddress %02X failed (%d)", self.name, address, r[2])
             return NA
@@ -2327,10 +2352,15 @@ class CorsairV2:
         self._xfer(V2_CMD_GET, opt1)
 
     def _start_transaction(self, opt1: int) -> int:
-        return self._xfer(V2_CMD_START_TX, opt1, self.light_ctrl)[2]
+        self.hid.write(bytes(_pkt(0x00, self.write_cmd, V2_CMD_START_TX, opt1, self.light_ctrl)))
+        if self.skip_reads:
+            return V2_CMD_START_TX
+        r = self.hid.read(PKT, V2_TIMEOUT if self._silent < 3 else V2_TIMEOUT_SHORT)
+        self._silent = 0 if r else self._silent + 1
+        return r[2] if r and len(r) > 2 else V2_CMD_START_TX  # no answer counts as "rejected", as upstream
 
     def _stop_transaction(self, opt1: int):
-        self._xfer(V2_CMD_STOP_TX, 0x01, opt1)
+        self._xfer(V2_CMD_STOP_TX, 0x01, opt1, timeout=V2_TIMEOUT if self._silent < 3 else V2_TIMEOUT_SHORT)
 
     def _send_block(self, data: bytes):
         """SetLEDs(): 0x06 header packet (57 data bytes) then 0x07 continuation packets (61 bytes), 2 ms pacing."""
@@ -2401,6 +2431,7 @@ class CorsairV2:
 
     # ---- colors -----------------------------------------------------------------------------
     def set_colors(self, colors: List[int]):
+        self._sent = True
         colors = list(colors)[: len(self.values)]
         ordered = [0] * self.buffer_len
         for i, c in enumerate(colors):
@@ -2425,7 +2456,7 @@ class CorsairV2:
             self._set_render_mode(V2_MODE_SW)
 
     def keepalive(self):
-        if self.device.active_mode == 0 and time.monotonic() - self.last_update > V2_UPDATE_PERIOD_S:
+        if self._sent and self.device.active_mode == 0 and time.monotonic() - self.last_update > V2_UPDATE_PERIOD_S:
             self.set_colors(self.device.colors)
 
     def close(self):

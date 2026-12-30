@@ -345,6 +345,44 @@ if shutil.which("git"):
         cmd == ["start-it"] and '"2.0.0"' in (clone / "rgbdeck" / "__init__.py").read_text(),
         "git: pulled to the new version",
     )
+    # a branch the release never reaches: the pull works, the version stays
+    git("checkout", "-b", "side", cwd=work)
+    (work / "rgbdeck" / "__init__.py").write_text('__version__ = "1.8.2"\n')
+    git("commit", "-am", "side", cwd=work)
+    git("push", "-u", "origin", "side", cwd=work)
+    other = tmp / "other"
+    git("clone", "-b", "side", str(origin), str(other), cwd=tmp)
+    try:
+        updater.apply(rel, "git", relaunch=["start-it"], package=other / "rgbdeck")
+        check(False, "a pull that brings no new version says so")
+    except updater.UpdateError as e:
+        check(
+            "1.8.2" in str(e) and "main" in str(e), "a pull that brings no new version says so, instead of restarting"
+        )
+    # a server that wants a password: nobody is there to type one
+
+    class Locked(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="x"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    locked = HTTPServer(("127.0.0.1", 0), Locked)
+    threading.Thread(target=locked.serve_forever, daemon=True).start()
+    git("remote", "set-url", "origin", f"http://127.0.0.1:{locked.server_port}/x.git", cwd=clone)
+    git("config", "credential.helper", "", cwd=clone)
+    began = time.monotonic()
+    try:
+        updater.apply(rel, "git", package=clone / "rgbdeck")
+        check(False, "a server that wants a password")
+    except updater.UpdateError as e:
+        took = time.monotonic() - began
+        check(took < 20, f"a server that wants a password: an error at once, no waiting ({took:.1f} s; {str(e)[:60]})")
+    locked.shutdown()
 else:
     print("SKIP git tests (git not installed)")
 

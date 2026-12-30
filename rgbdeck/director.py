@@ -17,7 +17,8 @@ they are switched to their "Off" mode and get their mode back afterwards.
 
 The host (the main window, or a stand-in in tests) supplies the looks themselves through a few methods:
 presets() -> [names], apply_preset(name), current_preset() -> name or None, set_animation(kind, speed),
-animation() -> (kind, speed), apply_color((r, g, b)), all_off(), shown_base(device) -> [colors].
+animation() -> (kind, speed), apply_color((r, g, b)), all_off(), shown_base(device) -> [colors],
+light_up(device): give a device whose look nobody knows a plain one.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
@@ -57,40 +58,85 @@ class Director(QObject):
         self.master = 100
         self._blackout: set = set()
         self._raw: Dict[int, List[int]] = {}  # device index -> the look as last handed to send()
-        self._parked: Dict[int, int] = {}  # device index -> mode it was in before a blackout switched it off
+        # (name, location) -> name of the mode it was in before a blackout switched it off. Not by index: the
+        # device may be looked for again, or unplugged and back, before the lights come on again
+        self._parked: Dict[Tuple[str, str], str] = {}
+        # switched off before this session ever sent them anything: what they showed cannot be asked for, so with
+        # the lights they come back in plain white instead of staying dark
+        self._unknown: Set[Tuple[str, str]] = set()
         self._flash: Optional[tuple] = None  # (t0, duration, rgb, pulses)
         self._flash_timer = QTimer(self)
         self._flash_timer.timeout.connect(self._flash_tick)
 
     # ---- output stage -----------------------------------------------------------
-    def send(self, dev, colors: List[int]):
-        """Show this look on the device (subject to flash, master brightness and blackout)."""
+    def send(self, dev, colors: List[int], passing: bool = False):
+        """Show this look on the device (subject to flash, master brightness and blackout). passing: a frame of an
+        animation or a typing effect (see LocalBackend.update_leds)."""
         self._raw[dev.index] = list(colors)
-        self.client.update_leds(dev, self._final(dev, colors))
+        self.client.update_leds(dev, self._final(dev, colors), passing and not self._blackout)
 
     def _final(self, dev, colors: List[int]) -> List[int]:
         if self._blackout:
             return [0] * len(colors)
-        out = list(colors)
         fl = self._flash
+        out = list(colors)
         if fl is not None:
             w = self._flash_weight(time.monotonic())
             if w > 0.0 and (any(out) or not getattr(self.client.driver_for(dev), "keeps_state", False)):
                 out = _toward(out, fl[2], w)  # a room light that is off does not flash
         return _scale(out, self.master / 100.0)
 
-    def forget(self):
-        """After a device scan: indexes mean different devices now."""
-        self._raw.clear()
-        self._parked.clear()
+    def forget(self, index: int):
+        """This index means another device now."""
+        self._raw.pop(index, None)
+
+    def arrived(self, dev):
+        """A device has joined (again): while the lights are off, it is off too."""
+        self._raw.pop(dev.index, None)
+        if self._blackout:
+            self.park(dev)
+            if dev.led_names and dev.current_mode.color_mode == MODE_COLORS_PER_LED:
+                self._note_unknown(dev)
+                self.send(dev, self.host.shown_base(dev))
+
+    def moved(self, old: Tuple[str, str], new: Tuple[str, str]):
+        """A device is back under another path."""
+        if old in self._parked:
+            self._parked[new] = self._parked.pop(old)
+
+    def _note_unknown(self, dev):
+        if not self.client.was_written(dev) and not any(self.host.shown_base(dev)):
+            self._unknown.add(dev.key)
+
+    def picked(self, dev):
+        """The user chose a mode for this device: what it was in before the lights went off is history."""
+        self._parked.pop(dev.key, None)
 
     def refresh(self):
         """Looks were changed behind send() (a preset was applied): take them from the host again."""
         self._raw.clear()
+        if self._blackout:
+            self._parked.clear()
+            for dev in list(self.client.devices):
+                self.park(dev)
         if self.master < 100 or self._blackout:
             self.resend()
 
-    def resend(self):
+    def park(self, dev):
+        """Lights off for a device that shows an onboard effect: its "Off" mode, and a note of what it was in."""
+        if dev.current_mode.color_mode == MODE_COLORS_PER_LED:
+            return
+        off = dev.mode_named("Off")
+        if off is not None and dev.current_mode is not off:
+            self._parked[dev.key] = dev.current_mode.name
+            self.client.update_mode(dev, off)
+
+    def true_mode(self, dev):
+        """The mode the device is meant to be in, whether or not the lights are off right now."""
+        name = self._parked.get(dev.key)
+        return (dev.mode_named(name) if name else None) or dev.current_mode
+
+    def resend(self, passing: bool = False):
         """Master, blackout or flash changed: put every per-LED device's look out again."""
         for dev in list(self.client.devices):
             if not dev.led_names or dev.current_mode.color_mode != MODE_COLORS_PER_LED:
@@ -99,10 +145,7 @@ class Director(QObject):
             if raw is None or len(raw) != len(dev.colors):
                 raw = self.host.shown_base(dev)
                 self._raw[dev.index] = list(raw)
-            try:
-                self.client.update_leds(dev, self._final(dev, raw))
-            except DeviceError:
-                continue
+            self.client.update_leds(dev, self._final(dev, raw), passing and not self._blackout)
 
     # ---- master brightness / blackout ---------------------------------------------
     def set_master(self, value: int):
@@ -116,6 +159,11 @@ class Director(QObject):
     def dark(self) -> bool:
         return bool(self._blackout)
 
+    @property
+    def away_only(self) -> bool:
+        """The lights are off, but only because nobody is there to see them."""
+        return bool(self._blackout) and self._blackout <= {"away", "sleep"}
+
     def blackout(self, reason: str, on: bool):
         """Lights off for this reason / the reason is gone. The look returns when no reason is left."""
         was = bool(self._blackout)
@@ -124,18 +172,21 @@ class Director(QObject):
         if was == now:
             return
         for dev in list(self.client.devices):
-            try:
-                if dev.current_mode.color_mode == MODE_COLORS_PER_LED:
-                    continue
-                if now:
-                    off = dev.mode_named("Off")
-                    if off is not None and dev.current_mode is not off:
-                        self._parked[dev.index] = dev.active_mode
-                        self.client.update_mode(dev, off)
-                elif dev.index in self._parked:
-                    self.client.update_mode(dev, dev.modes[self._parked.pop(dev.index)])
-            except (DeviceError, IndexError):
+            if now:
+                self.park(dev)
+                if dev.led_names and dev.current_mode.color_mode == MODE_COLORS_PER_LED:
+                    self._note_unknown(dev)
                 continue
+            if dev.key in self._unknown and not any(self.host.shown_base(dev)):
+                self.host.light_up(dev)
+            name = self._parked.pop(dev.key, None)
+            mode = dev.mode_named(name) if name else None
+            if mode is not None:
+                self.client.update_mode(dev, mode)
+        if not now:
+            self._parked.clear()
+            self._unknown.clear()
+            self._raw = {i: raw for i, raw in self._raw.items() if any(raw)}  # the rest is asked for again
         self.resend()
         self.changed.emit()
 
@@ -145,7 +196,7 @@ class Director(QObject):
     # ---- flash ------------------------------------------------------------------
     def flash(self, rgb: Tuple[int, int, int], pulses: int = 2):
         """Pulse every device toward this color a couple of times, then leave the look as it was."""
-        if self._blackout:
+        if self._blackout or self._flash is not None:  # one after the other: a burst of messages is one flash
             return
         pulses = max(1, min(6, int(pulses)))
         self._flash = (time.monotonic(), pulses * FLASH_PULSE, tuple(rgb), pulses)
@@ -166,7 +217,7 @@ class Director(QObject):
         if fl is None or time.monotonic() - fl[0] >= fl[1]:
             self._flash = None
             self._flash_timer.stop()
-        self.resend()
+        self.resend(passing=True)
 
     # ---- actions ------------------------------------------------------------------
     def next_preset(self) -> Optional[str]:
@@ -216,7 +267,7 @@ class Director(QObject):
                 self.changed.emit()
                 return f"ok animate {kind or 'off'}"
             if cmd == "brightness":
-                if arg[:1] in "+-" and arg[1:].isdigit():
+                if arg[:1] in ("+", "-") and arg[1:].isdigit():
                     self.set_master(self.master + int(arg))
                 elif arg.isdigit():
                     self.set_master(int(arg))

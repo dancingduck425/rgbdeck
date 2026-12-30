@@ -41,6 +41,10 @@ class DeviceError(Exception):
     """A device stopped answering or went away."""
 
 
+class DeviceGone(DeviceError):
+    """The device is not there any more (unplugged, or its handle is no longer good): look for it again."""
+
+
 @dataclass
 class Mode:
     index: int
@@ -122,6 +126,13 @@ class Device:
     led_names: List[str]
     colors: List[int]
     experimental: bool = False  # driver ported from sources but not yet verified on real hardware
+    # the same device as found by a later scan; whoever still holds this object reaches it through here
+    successor: Optional["Device"] = field(default=None, repr=False, compare=False)
+
+    @property
+    def key(self) -> Tuple[str, str]:
+        """Which device this is, across scans (an index only says which slot it has right now)."""
+        return self.name, self.location
 
     @property
     def current_mode(self) -> Mode:

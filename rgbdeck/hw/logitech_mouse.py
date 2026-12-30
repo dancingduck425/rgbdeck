@@ -40,7 +40,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from rgbdeck.models import (
     Device,
@@ -212,10 +212,15 @@ ZONE_LOCATION_NAMES: Dict[int, str] = {
 # LogitechHIDPP20Controller.cpp constructor defaults for WritePowerConfig(idle_timeout_s, sleep_timeout_s)
 POWER_IDLE_S, POWER_SLEEP_S = 60, 300
 DEFAULT_COLOR = 0x00B4FF
+AWAY_POLL = 2.0  # seconds between looks for a wireless device that does not answer
 
 
 class DeviceOffline(DeviceError):
     """The receiver answered for the slot: the paired device is asleep, off or away on its cable."""
+
+
+class NotForUs(DeviceError):
+    """It is awake and it is not a device with lights this driver handles: no use asking it again."""
 
 
 @dataclass
@@ -245,6 +250,13 @@ def _hidpp_error(code: int, dev_idx: int, feat_idx: int, fn: int) -> DeviceError
     )
 
 
+def _connected_slot(buf: bytes) -> int:
+    """The slot of a receiver's "this device is connected now" notification, 0 for any other frame."""
+    if len(buf) >= 7 and buf[0] == REPORT_SHORT and buf[2] == NOTIF_DEVICE_CONNECTION and not buf[4] & 0x40:
+        return buf[1] if buf[1] in RECEIVER_SLOTS else 0
+    return 0
+
+
 class HidppLink:
     """One /dev/hidraw node carrying HID++ frames: a wired device, or a receiver shared by all its paired slots.
 
@@ -260,6 +272,7 @@ class HidppLink:
         self.min_interval = 0.008 if wireless else 0.0  # CONTRIBUTING: rate-limit anything over a wireless link
         self._last_write = 0.0
         self.users = 0
+        self.reconnected: Set[int] = set()  # slots that came back; their driver has to claim them again
 
     def write_raw(self, pkt: bytes):
         if self.min_interval:
@@ -276,41 +289,75 @@ class HidppLink:
 
         Frames for other device indexes (sibling slots, receiver notifications) and other requests are skipped.
         BUSY (0x08) resends after a short pause (LogitechHIDPP20Controller.cpp SendAcked); a receiver 0x8F frame
-        with ERR_RESOURCE_ERROR raises DeviceOffline so a sleeping mouse never hangs the caller.
+        with ERR_RESOURCE_ERROR raises DeviceOffline so a sleeping mouse never hangs the caller. What is still
+        waiting to be read is dropped first (SendAcked flush_before): answers to questions given up on.
         """
         if len(data) > 16:
             raise ValueError("HID++ long report carries at most 16 payload bytes")
         fn_sw = (fn & 0xF0) | SWID
         pkt = bytes([REPORT_LONG, dev_idx, feat_idx, fn_sw]) + data
         pkt += bytes(20 - len(pkt))
+        self.flush()
+        unanswered = 0
         for _attempt in range(attempts):
             self.write_raw(pkt)
-            deadline = time.monotonic() + timeout
-            busy = False
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                buf = self.hid.read(64, remaining)
-                if not buf or len(buf) < 6 or buf[0] not in (REPORT_SHORT, REPORT_LONG, REPORT_VLONG):
-                    continue
-                if buf[1] != dev_idx:
-                    continue
-                if buf[2] == 0xFF and buf[3] == feat_idx and buf[4] == fn_sw:  # HID++ 2.0 error frame
-                    if buf[5] == ERR_BUSY:
-                        busy = True
-                        break
-                    raise _hidpp_error(buf[5], dev_idx, feat_idx, fn)
-                if buf[2] == ERR_HIDPP10 and buf[3] == feat_idx and buf[4] == fn_sw:  # receiver answers for the slot
-                    if buf[5] == ERR_RESOURCE:
-                        raise DeviceOffline(f"device index {dev_idx} is not connected (asleep or switched off)")
-                    raise _hidpp_error(buf[5], dev_idx, feat_idx, fn)
-                if buf[2] == feat_idx and buf[3] == fn_sw:
-                    payload = bytes(buf[4:20])
-                    return payload + bytes(16 - len(payload))
-            if busy:
+            answer = self._answer(dev_idx, feat_idx, fn, fn_sw, time.monotonic() + timeout)
+            if answer is None:
+                unanswered += 1
+            elif answer == b"":  # BUSY
                 time.sleep(0.03)
+            else:
+                if unanswered:
+                    self._drain_late(dev_idx, feat_idx, fn_sw, unanswered)
+                return answer
         raise DeviceError(f"device index 0x{dev_idx:02X} did not answer feature idx 0x{feat_idx:02X} fn 0x{fn:02X}")
+
+    def _answer(self, dev_idx: int, feat_idx: int, fn: int, fn_sw: int, deadline: float) -> Optional[bytes]:
+        """The 16 payload bytes of the answer, b"" for BUSY, None when nothing came before the deadline."""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            buf = self.hid.read(64, remaining)
+            if not buf or len(buf) < 6 or buf[0] not in (REPORT_SHORT, REPORT_LONG, REPORT_VLONG):
+                continue
+            self._note(buf)
+            if buf[1] != dev_idx:
+                continue
+            if buf[2] in (0xFF, ERR_HIDPP10) and buf[3] == feat_idx and buf[4] == fn_sw:
+                if buf[2] == 0xFF and buf[5] == ERR_BUSY:  # HID++ 2.0 error frame
+                    return b""
+                if buf[2] == ERR_HIDPP10 and buf[5] == ERR_RESOURCE:  # the receiver answers for the slot
+                    raise DeviceOffline(f"device index {dev_idx} is not connected (asleep or switched off)")
+                raise _hidpp_error(buf[5], dev_idx, feat_idx, fn)
+            if buf[2] == feat_idx and buf[3] == fn_sw:
+                return bytes(buf[4:20]).ljust(16, b"\0")
+
+    def _drain_late(self, dev_idx: int, feat_idx: int, fn_sw: int, count: int):
+        """A question asked twice can be answered twice. The answers look alike, so the second one would be taken
+        for the answer to the next question of the same kind: wait a moment for it here."""
+        end = time.monotonic() + 0.15
+        while count and time.monotonic() < end:
+            buf = self.hid.read(64, max(0.0, end - time.monotonic()))
+            if not buf or len(buf) < 6:
+                continue
+            if buf[1] == dev_idx and buf[2] == feat_idx and buf[3] == fn_sw:
+                count -= 1
+            else:
+                self._note(buf)
+
+    def flush(self):
+        """Throw away what is waiting, but remember which slots have just (re)connected."""
+        for _ in range(256):
+            buf = self.hid.read(64, 0)
+            if not buf:
+                return
+            self._note(buf)
+
+    def _note(self, buf: bytes):
+        slot = _connected_slot(buf)
+        if slot:
+            self.reconnected.add(slot)
 
     def rap(
         self, sub_id: int, address: int, data: bytes = b"", data0: Optional[int] = None, timeout: float = 0.3
@@ -424,6 +471,7 @@ class LogitechHidppDevice:
         serial: str = "",
     ):
         self.link = link
+        self.io_key = id(link)  # everything behind one receiver takes turns on its handle
         self.dev_idx = dev_idx
         self.pid = usb_pid
         self.wireless = dev_idx != DEV_IDX_WIRED
@@ -433,6 +481,12 @@ class LogitechHidppDevice:
         self.claimed = False
         self.upgrade_pending = False
         self.sent: List[int] = []
+        self._stale = False  # it does not show what it should: it was away when it was told
+        self._retry_at = 0.0  # not spoken to before this time, after it did not answer
+        self.keepalive_interval = AWAY_POLL
+        if not self.wireless:
+            self.keepalive = None  # a cable that goes away takes the whole device with it
+        self._timers = (POWER_IDLE_S, POWER_SLEEP_S)
         link.acquire()
         try:
             link.hid.drain()
@@ -452,11 +506,11 @@ class LogitechHidppDevice:
             ):
                 self.feat[fid] = self._get_feature_index(fid)
             if self.feat[FEAT_PER_KEY_8080]:
-                raise DeviceError("per-key keyboard (feature 0x8080): handled by rgbdeck.hw.logitech_hidpp")
+                raise NotForUs("per-key keyboard (feature 0x8080): handled by rgbdeck.hw.logitech_hidpp")
             name, dev_type = self._read_name_type()
             name = name or fallback_name
             if dev_type in SKIP_DEV_TYPES:
-                raise DeviceError(f"{name}: keyboard-class device, left to rgbdeck.hw.logitech_hidpp")
+                raise NotForUs(f"{name}: keyboard-class device, left to rgbdeck.hw.logitech_hidpp")
             type_name = DEV_TYPE_NAMES.get(dev_type, fallback_type)
             # DiscoverRGBEffects(): 0x8071 first, then 0x8070 (0x0600 Centurion is not ported)
             if self.feat[FEAT_RGB_EFFECTS]:
@@ -464,8 +518,9 @@ class LogitechHidppDevice:
             elif self.feat[FEAT_COLOR_LED_EFFECTS]:
                 self.page, self.rgb_idx = FEAT_COLOR_LED_EFFECTS, self.feat[FEAT_COLOR_LED_EFFECTS]
             else:
-                raise DeviceError(f"{name}: no 0x8071 / 0x8070 lighting feature")
+                raise NotForUs(f"{name}: no 0x8071 / 0x8070 lighting feature")
             self._discover_clusters()
+            self._read_timers()
             if not self.clusters:
                 raise DeviceError(f"{name}: lighting feature reports no clusters")
             if self.feat[FEAT_PER_KEY_8081]:
@@ -474,10 +529,10 @@ class LogitechHidppDevice:
                     name,
                     self.page,
                 )
-        except DeviceError:
+            self.device = self._build_device(name, type_name, location, serial)
+        except Exception:
             link.release()
             raise
-        self.device = self._build_device(name, type_name, location, serial)
         log.info(
             "%s: %d cluster(s) on feature 0x%04X, effects %s",
             name,
@@ -485,6 +540,12 @@ class LogitechHidppDevice:
             self.page,
             ["0x%04X" % e.effect_id for e in self.clusters[0].effects],
         )
+
+    @property
+    def resets_on_close(self) -> bool:
+        """Does it go back to its stored lighting when close() gives control back? Only the effects of 0x8071 are
+        written into it as they are set."""
+        return self.page == FEAT_COLOR_LED_EFFECTS or self.device.active_mode <= 1
 
     # ---- transport helpers -----------------------------------------------------------------------
     def _fap(self, feat_idx: int, fn: int, data: bytes = b"", **kw) -> bytes:
@@ -552,6 +613,21 @@ class LogitechHidppDevice:
                 # [0..1] echo, [2..3] effect type id, [4..5] capabilities, [6..7] default period (ms)
                 cluster.effects.append(Effect(j, (e[2] << 8) | e[3], (e[4] << 8) | e[5], (e[6] << 8) | e[7]))
             self.clusters.append(cluster)
+
+    def _read_timers(self):
+        """After how many seconds the device dims and switches its lights off by itself: what is set in it is what
+        _claim() writes back (LogitechHIDPP20Controller.cpp ReadFirmwareTimers())."""
+        if self.page != FEAT_RGB_EFFECTS:
+            return
+        try:
+            r = self._fap(self.rgb_idx, FN_8071_PWR_CONFIG, bytes([0x00]))
+        except DeviceOffline:
+            raise
+        except DeviceError as e:
+            log.debug("lighting timers not read (%s), using %s", e, self._timers)
+            return
+        idle, sleep = (r[3] << 8) | r[4], (r[5] << 8) | r[6]
+        self._timers = (idle or POWER_IDLE_S, sleep or POWER_SLEEP_S)
 
     def _build_device(self, name: str, type_name: str, location: str, serial: str) -> Device:
         """Mode table per RGBController_LogitechHIDPP20.cpp constructor (effects of cluster 0; one LED per cluster;
@@ -683,7 +759,7 @@ class LogitechHidppDevice:
         else:
             self._fap(self.rgb_idx, FN_8071_SW_CONTROL, bytes([0x01, 0x03, 0x06]))  # [set, mode 3, flags 6]
             self._fap(self.rgb_idx, FN_8071_PWR_MODE, bytes([0x01, 0x01]))  # SetRGBPowerMode(1)
-            self._fap(self.rgb_idx, FN_8071_PWR_CONFIG, _power_config(POWER_IDLE_S, POWER_SLEEP_S))
+            self._fap(self.rgb_idx, FN_8071_PWR_CONFIG, _power_config(*self._timers))
             self._set_host_mode(True)
             self.upgrade_pending = True
         self.claimed = True
@@ -741,17 +817,77 @@ class LogitechHidppDevice:
         fn = FN_8071_SET_EFFECT if self.page == FEAT_RGB_EFFECTS else FN_8070_SET_EFFECT
         self._fap(self.rgb_idx, fn, payload)
 
+    # ---- a mouse that goes to sleep ------------------------------------------------------------------
+    def _lost(self, wait: float = AWAY_POLL):
+        """It did not take what it was told, or has just come back: nothing sent so far counts any more."""
+        self.claimed = self.upgrade_pending = False
+        self.sent = []
+        self._stale = True
+        self._retry_at = time.monotonic() + wait
+
+    def _came_back(self) -> bool:
+        if self.dev_idx not in self.link.reconnected:
+            return False
+        self.link.reconnected.discard(self.dev_idx)
+        self._lost(wait=0.0)
+        return True
+
+    def keepalive(self):
+        """Every two seconds while nothing else is sent: has the mouse come back, and does it need its look?
+        Costs no radio traffic while all is well."""
+        self.link.flush()
+        self._came_back()
+        if not self._stale or time.monotonic() < self._retry_at:
+            return
+        try:
+            self._get_feature_index(FEAT_FEATURE_SET, timeout=0.1, attempts=1)
+            self.set_mode(self.device.current_mode)
+        except DeviceError:
+            self._retry_at = time.monotonic() + AWAY_POLL
+
     # ---- driver contract -----------------------------------------------------------------------------
     def set_colors(self, colors: List[int]):
+        """The colors, to be delivered when the mouse is back if it sleeps now (that is not an error)."""
+        n = len(self.clusters)
+        self.device.colors = (list(colors) + [0] * n)[:n]
+        self._came_back()
+        if time.monotonic() < self._retry_at:
+            self._stale = True
+            return
+        try:
+            self._send_colors(self.device.colors)
+            if self._stale:  # it was away, and an effect's settings may have been missed as well
+                self._stale = self.device.current_mode.color_mode != MODE_COLORS_PER_LED
+        except DeviceOffline as e:
+            log.debug("%s: %s", self.device.name, e)
+            self._lost()
+        except DeviceError:
+            self._lost()
+            raise
+
+    def set_mode(self, mode: Mode, save: bool = False):
+        self.device.active_mode = mode.index
+        self._came_back()
+        self._retry_at = 0.0
+        try:
+            self._send_mode(mode, save)
+            self._stale = False
+        except DeviceOffline as e:
+            log.debug("%s: %s", self.device.name, e)
+            self._lost()
+            if save:
+                raise DeviceError(f"{self.device.name} is asleep or switched off: nothing could be stored in it") from e
+        except DeviceError:
+            self._lost()
+            raise
+
+    def _send_colors(self, colors: List[int]):
         """Per-zone colors. Direct rides the Static/Fixed effect per cluster (RGBController_LogitechHIDPP20.cpp
         DeviceUpdateLEDs zone path); other per-LED modes (Static/Breathing on multi-cluster devices) re-issue the
         active effect with the cluster's color. Only clusters whose color changed are written."""
-        colors = list(colors)[: len(self.clusters)]
-        colors += [0] * (len(self.clusters) - len(colors))
         mode = self.device.current_mode
         if mode.color_mode != MODE_COLORS_PER_LED:
-            self.device.colors = colors  # an effect without per-zone colors is running: nothing to push
-            return
+            return  # an effect without per-zone colors is running: nothing to push
         self._claim()
         eff_id = self.mode_effect.get(mode.index, EFF_STATIC)
         period = _period_for(eff_id, mode.speed)
@@ -774,18 +910,16 @@ class LogitechHidppDevice:
                 False,
             )
         self.sent = list(colors)
-        self.device.colors = list(colors)
         self._upgrade()
 
-    def set_mode(self, mode: Mode, save: bool = False):
+    def _send_mode(self, mode: Mode, save: bool):
         """RGBController_LogitechHIDPP20.cpp DeviceUpdateMode(): Off = Static black on every cluster; effects are
         applied to every cluster with the effect's index in that cluster. Persist byte: 0x8070 only when saving,
         0x8071 always (what the vendor app sends; persist=0 effects were not visibly applied)."""
-        self.device.active_mode = mode.index
         self.sent = []
         self._claim()
         if mode.index == 0:  # Direct: push the zone buffer through Static
-            self.set_colors(self.device.colors)
+            self._send_colors(self.device.colors)
             return
         is_8070 = self.page == FEAT_COLOR_LED_EFFECTS
         eff_id = self.mode_effect.get(mode.index, EFF_OFF)
@@ -834,11 +968,11 @@ class LogitechHidppDevice:
             idx = self.feat.get(FEAT_UNIFIED_BATTERY)
             if idx:
                 r = self._fap(idx, FN_1004_GET_STATUS)
-                return r[0], bool(r[2] or r[3])
+                return (min(100, r[0]), bool(r[2] or r[3])) if r[0] else None  # 0: it does not know
             idx = self.feat.get(FEAT_BATTERY_STATUS)
             if idx:
                 r = self._fap(idx, FN_1000_GET_LEVEL_STATUS)
-                return r[0], r[2] in (1, 2, 3, 4)
+                return (min(100, r[0]), r[2] in (1, 2, 3, 4)) if r[0] else None
         except DeviceError as e:
             log.debug("battery read failed: %s", e)
         return None
@@ -940,7 +1074,9 @@ def open_wired(link: HidppLink, pid: int) -> LogitechHidppDevice:
 
 
 def open_receiver(link: HidppLink, pid: int) -> List[LogitechHidppDevice]:
-    """One driver per paired slot that is awake; sleeping or absent slots are logged and skipped (rescan wakes them)."""
+    """One driver per paired slot that is awake. Sleeping or absent slots are logged and skipped; also_present()
+    notices when one of them wakes up."""
+    known = _listed.setdefault(link.path, set())
     slots = enumerate_receiver(link)
     if not slots:
         log.info("%s at %s: no paired devices", RECEIVERS.get(pid, "receiver"), link.path)
@@ -951,7 +1087,7 @@ def open_receiver(link: HidppLink, pid: int) -> List[LogitechHidppDevice]:
         fallback = WIRELESS_PID_NAMES.get(wpid) or (f"Logitech {codename}" if codename else "Logitech wireless device")
         if not online:
             log.info(
-                "%s slot %d (%s, wireless pid %04x) is asleep or off; skipped until the next rescan",
+                "%s slot %d (%s, wireless pid %04x) is asleep or off; skipped until it wakes up",
                 link.path,
                 idx,
                 fallback,
@@ -972,22 +1108,69 @@ def open_receiver(link: HidppLink, pid: int) -> List[LogitechHidppDevice]:
         except DeviceOffline as e:
             log.info("%s slot %d (%s): %s", link.path, idx, fallback, e)
             continue
+        except NotForUs as e:
+            log.info("%s slot %d (%s) skipped: %s", link.path, idx, fallback, e)
+            known.add(idx)
+            continue
         except DeviceError as e:
             log.info("%s slot %d (%s) skipped: %s", link.path, idx, fallback, e)
             continue
         out.append(dev)
+        known.add(idx)
     return out
+
+
+# Devices that were asleep when their receiver was looked at. A second handle on the receiver hears them wake up.
+_listed: Dict[str, Set[int]] = {}  # receiver -> slots that need no looking at: listed, or not for this driver
+_ears: Dict[str, HidDevice] = {}
+_woken: Dict[Tuple[str, int], int] = {}  # (receiver, slot) -> how often it woke up while it was not listed
+
+
+def also_present() -> frozenset:
+    """What the backend cannot see by looking at the USB devices: a change of this means "probe again"."""
+    for path, hid in list(_ears.items()):
+        try:
+            for _ in range(256):
+                buf = hid.read(64, 0)
+                if not buf:
+                    break
+                slot = _connected_slot(buf)
+                if slot and slot not in _listed.get(path, ()):
+                    _woken[path, slot] = _woken.get((path, slot), 0) + 1
+                    log.info("%s slot %d is awake now", path, slot)
+        except DeviceError:  # unplugged
+            _ears.pop(path).close()
+    return frozenset((*k, n) for k, n in _woken.items())
+
+
+def _listen(paths: List[str]):
+    for hid in _ears.values():
+        hid.close()
+    _ears.clear()
+    for path in paths:
+        try:
+            _ears[path] = HidDevice(path)
+        except DeviceError as e:
+            log.debug("not listening to %s: %s", path, e)
+
+
+def shutdown():
+    _listen([])
 
 
 def probe() -> List[LogitechHidppDevice]:
     """Every supported Logitech mouse / mat / headset reachable right now. Never raises."""
     found: List[LogitechHidppDevice] = []
-    done_pids: set = set()
+    lighting_interface: Dict[
+        int, int
+    ] = {}  # of each wired model: another interface of the same mouse is no second mouse
+    receivers: List[str] = []
+    _listed.clear()
     for info in enumerate_hid(VID_LOGITECH):
         try:
             if info.pid not in WIRED and info.pid not in RECEIVERS:
                 continue
-            if info.pid in done_pids or not is_hidpp_interface(info):
+            if lighting_interface.get(info.pid, info.interface) != info.interface or not is_hidpp_interface(info):
                 continue
             try:
                 hid = HidDevice(info.path)
@@ -997,10 +1180,11 @@ def probe() -> List[LogitechHidppDevice]:
             link = HidppLink(hid, wireless=info.pid in RECEIVERS)
             try:
                 if info.pid in RECEIVERS:
+                    receivers.append(info.path)
                     found += open_receiver(link, info.pid)
                 else:
                     found.append(open_wired(link, info.pid))
-                    done_pids.add(info.pid)
+                    lighting_interface[info.pid] = info.interface
             except DeviceError as e:
                 log.info("skipping %s (%04x): %s", info.path, info.pid, e)
             finally:
@@ -1008,4 +1192,5 @@ def probe() -> List[LogitechHidppDevice]:
                     hid.close()
         except Exception:  # noqa: BLE001 - probe must never take the backend down
             log.exception("probe failed on %s", info.path)
+    _listen(receivers)
     return found

@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -147,7 +148,8 @@ def _has_usage(desc: bytes, usage: int) -> bool:
 def _hid_serial(path: str) -> str:
     """USB serial (HID_UNIQ) from sysfs; OpenRGB reads hid_get_serial_number_string."""
     try:
-        uevent = open(f"/sys/class/hidraw/{os.path.basename(path)}/device/uevent").read()
+        with open(f"/sys/class/hidraw/{os.path.basename(path)}/device/uevent", encoding="utf-8", errors="replace") as f:
+            uevent = f.read()
     except OSError:
         return ""
     for line in uevent.splitlines():
@@ -159,6 +161,8 @@ def _hid_serial(path: str) -> str:
 def _usb_parent(path: str) -> str:
     """Identify the physical USB device behind a hidraw node so one mouse with several matching
     interfaces yields one driver."""
+    if not path.startswith("/dev/"):
+        return path  # Windows: the path names the interface; the rules pick one interface per device there
     try:
         real = os.path.realpath(f"/sys/class/hidraw/{os.path.basename(path)}/device")
         iface_dir = os.path.basename(os.path.dirname(real))  # e.g. 1-3:1.2
@@ -1174,7 +1178,7 @@ class HyperXPulsefireFPSPro(HyperXPulsefireSurge):
 class HyperXPulsefireRaid(_HyperXDevice):
     """Pulsefire Raid (0951:16E4, interface 1, usage page 0xFF01, usage 0x01). HyperXPulsefireRaidController.cpp:
     264-byte feature report 07 0A R1 G1 B1 R2 G2 B2 A0, 10 ms after each; keepalive threshold 1 s.
-    OpenRGB flags brightness on Direct but never sends it (the controller has no brightness packet)."""
+    OpenRGB flags brightness on Direct but never sends it (the controller has no brightness packet); left out here."""
 
     TYPE_NAME = "Mouse"
     DESCRIPTION = "HyperX Pulsefire Raid Device"
@@ -1186,10 +1190,7 @@ class HyperXPulsefireRaid(_HyperXDevice):
             0,
             "Direct",
             0x00,
-            MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_BRIGHTNESS,
-            brightness_min=0x00,
-            brightness_max=0x64,
-            brightness=0x64,
+            MODE_FLAG_HAS_PER_LED_COLOR,
             color_mode=MODE_COLORS_PER_LED,
         )
         return self._make_device([direct], zones, ["Scroll Wheel", "Logo"])
@@ -1478,7 +1479,8 @@ class HyperXQuadCast2S(_HyperXDevice):
     KEEPALIVE_INTERVAL = 1.0
     KEEPALIVE_DIRECT_ONLY = False
     LEDS = 108
-    REPLY_TIMEOUT = 2.0
+    REPLY_TIMEOUT = 0.2  # the echo comes within milliseconds
+    SAVE_TIMEOUT = 1.0  # writing its memory may take it longer
 
     def __init__(self, hid: HidDevice, info: HidInfo, name: str):
         self.errors = 0
@@ -1517,14 +1519,20 @@ class HyperXQuadCast2S(_HyperXDevice):
             self.errors = 1
         self.last_error = now
 
-    def _xfer(self, pkt: bytes):
+    def _xfer(self, pkt: bytes, timeout: float = REPLY_TIMEOUT) -> bool:
+        """One packet and its echo. False: no echo, so the rest of the frame is not worth sending."""
+        self.hid.drain()
         self.hid.write(pkt)
-        reply = self.hid.read(64, timeout=self.REPLY_TIMEOUT)
-        if not reply or len(reply) < 16 or reply[14] != pkt[0] or reply[15] != pkt[1]:
-            log.debug("%s: no/invalid echo for %02X %02X", self.name, pkt[0], pkt[1])
-            self._track_error()
+        end = time.monotonic() + timeout
+        while (left := end - time.monotonic()) > 0:
+            reply = self.hid.read(64, timeout=left)
+            if reply and len(reply) >= 16 and reply[14] == pkt[0] and reply[15] == pkt[1]:
+                return True
+        log.debug("%s: no echo for %02X %02X", self.name, pkt[0], pkt[1])
+        self._track_error()
+        return False
 
-    def _color_packets(self, colors: List[int], cmd: int):
+    def _color_packets(self, colors: List[int], cmd: int, timeout: float = REPLY_TIMEOUT) -> bool:
         for p in range(6):
             buf = bytearray(64)
             buf[0] = 0x44
@@ -1532,21 +1540,27 @@ class HyperXQuadCast2S(_HyperXDevice):
             buf[2] = p
             for c, col in enumerate(colors[p * 20 : p * 20 + 20]):
                 buf[4 + 3 * c : 7 + 3 * c] = u32_to_rgb(col)
-            self._xfer(bytes(buf))
+            if not self._xfer(bytes(buf), timeout):
+                return False
+        return True
 
     def _send_direct(self, colors: List[int]):
         if time.monotonic() < self.pause_until:
             return
-        self._xfer(bytes([0x44, 0x01, 0x06]) + bytes(61))
-        self._color_packets(colors, 0x02)
+        if self._xfer(bytes([0x44, 0x01, 0x06]) + bytes(61)):
+            self._color_packets(colors, 0x02)
 
     def save_colors(self, colors: List[int]):
-        if time.monotonic() < self.pause_until:
-            return
-        self._xfer(bytes([0x44, 0x03, 0x01, 0x06]) + bytes(60))
-        self._color_packets(colors, 0x04)
-        self._xfer(bytes([0x42, 0x02, 0x00, 0x00, 0x00, 0xE8, 0x03]) + bytes(57))  # "framerate" (static frame)
-        self._xfer(bytes([0x40, 0x01, 0x00, 0x00, 0xFF]) + bytes(59))
+        self.pause_until = 0.0
+        stored = (
+            self._xfer(bytes([0x44, 0x03, 0x01, 0x06]) + bytes(60), self.SAVE_TIMEOUT)
+            and self._color_packets(colors, 0x04, self.SAVE_TIMEOUT)
+            # "framerate" (static frame)
+            and self._xfer(bytes([0x42, 0x02, 0x00, 0x00, 0x00, 0xE8, 0x03]) + bytes(57), self.SAVE_TIMEOUT)
+            and self._xfer(bytes([0x40, 0x01, 0x00, 0x00, 0xFF]) + bytes(59), self.SAVE_TIMEOUT)
+        )
+        if not stored:
+            raise DeviceError(f"{self.name} did not confirm storing its colors")
 
     def set_mode(self, mode: Mode, save: bool = False):
         self.device.active_mode = mode.index
@@ -1558,7 +1572,8 @@ class HyperXQuadCast2S(_HyperXDevice):
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# detection table (Linux rows of the *ControllerDetect.cpp REGISTER_HID_DETECTOR_* lines)
+# detection table (the *ControllerDetect.cpp REGISTER_HID_DETECTOR_* lines). A few devices are registered on another
+# interface on Windows (#ifdef _WIN32): `windows` replaces (iface, page, usage) there, () drops the row.
 # ----------------------------------------------------------------------------------------------------------------
 @dataclass
 class _Rule:
@@ -1569,6 +1584,7 @@ class _Rule:
     iface: int = -1  # -1 = any interface
     page: int = -1  # -1 = any usage page
     usage: int = -1  # -1 = any usage
+    windows: Optional[Tuple[int, ...]] = None
 
 
 def _mat(underglow: int, strip: int):
@@ -1577,13 +1593,13 @@ def _mat(underglow: int, strip: int):
 
 RULES: List[_Rule] = [
     # HyperXKeyboardController/*/*Detect.cpp
-    _Rule(VID_KINGSTON, 0x16E5, "HyperX Alloy Origins", HyperXAlloyOrigins, 0),
-    _Rule(VID_HP, 0x0591, "HyperX Alloy Origins (HP)", HyperXAlloyOrigins, 0),
-    _Rule(VID_KINGSTON, 0x1734, "HyperX Alloy Origins 60", HyperXAlloyOrigins60, 0),
-    _Rule(VID_HP, 0x0C8E, "HyperX Alloy Origins 60 (HP)", HyperXAlloyOrigins60, 0),
-    _Rule(VID_HP, 0x038F, "HyperX Alloy Origins 65 (HP)", HyperXAlloyOrigins65, 0),
-    _Rule(VID_KINGSTON, 0x1711, "HyperX Alloy Elite 2", HyperXAlloyElite2, 0),
-    _Rule(VID_HP, 0x058F, "HyperX Alloy Elite 2 (HP)", HyperXAlloyElite2, 0),
+    _Rule(VID_KINGSTON, 0x16E5, "HyperX Alloy Origins", HyperXAlloyOrigins, 0, windows=(3,)),
+    _Rule(VID_HP, 0x0591, "HyperX Alloy Origins (HP)", HyperXAlloyOrigins, 0, windows=(3, 0xFF90)),
+    _Rule(VID_KINGSTON, 0x1734, "HyperX Alloy Origins 60", HyperXAlloyOrigins60, 0, windows=(3,)),
+    _Rule(VID_HP, 0x0C8E, "HyperX Alloy Origins 60 (HP)", HyperXAlloyOrigins60, 0, windows=(3,)),
+    _Rule(VID_HP, 0x038F, "HyperX Alloy Origins 65 (HP)", HyperXAlloyOrigins65, 0, windows=(3,)),
+    _Rule(VID_KINGSTON, 0x1711, "HyperX Alloy Elite 2", HyperXAlloyElite2, 0, windows=(3, 0xFF90)),
+    _Rule(VID_HP, 0x058F, "HyperX Alloy Elite 2 (HP)", HyperXAlloyElite2, 0, windows=(3, 0xFF90)),
     _Rule(VID_KINGSTON, 0x16BE, "HyperX Alloy Elite RGB", HyperXAlloyElite, 2, 0xFF01),
     _Rule(VID_KINGSTON, 0x16DC, "HyperX Alloy FPS RGB", HyperXAlloyFPS, 2, 0xFF01),
     _Rule(VID_KINGSTON, 0x16E6, "HyperX Alloy Origins Core", HyperXAlloyOriginsCore, 2),
@@ -1602,12 +1618,21 @@ RULES: List[_Rule] = [
     _Rule(VID_HP, 0x088E, "HyperX Pulsefire Dart (Wired)", HyperXPulsefireDart, 1, 0xFF13),
     _Rule(VID_KINGSTON, 0x16E4, "HyperX Pulsefire Raid", HyperXPulsefireRaid, 1, 0xFF01, 0x01),
     _Rule(VID_HP, 0x0F8F, "HyperX Pulsefire Haste", HyperXPulsefireHaste, 3, 0xFF90),
-    _Rule(VID_HP, 0x0F8F, "HyperX Pulsefire Haste", HyperXPulsefireHaste, 0, 0x0001, 0x01),
-    _Rule(VID_KINGSTON, 0x1727, "HyperX Pulsefire Haste", HyperXPulsefireHaste, -1, 0x0001, 0x02),
+    _Rule(VID_HP, 0x0F8F, "HyperX Pulsefire Haste", HyperXPulsefireHaste, 0, 0x0001, 0x01, windows=()),
+    _Rule(VID_KINGSTON, 0x1727, "HyperX Pulsefire Haste", HyperXPulsefireHaste, -1, 0x0001, 0x02, windows=(3, 0xFF90)),
     # HyperXMousematController/HyperXMousematControllerDetect.cpp
     _Rule(VID_KINGSTON, 0x1705, "HyperX Fury Ultra", _mat(15, 5), 0),
     _Rule(VID_HP, 0x0F8D, "HyperX Pulsefire Mat", _mat(15, 5), 1, 0xFF90, 0xFF00),
-    _Rule(VID_KINGSTON, 0x1741, "HyperX Pulsefire Mat RGB Mouse Pad XL", _mat(2, 0), 0, 0x0C, 0x01),
+    _Rule(
+        VID_KINGSTON,
+        0x1741,
+        "HyperX Pulsefire Mat RGB Mouse Pad XL",
+        _mat(2, 0),
+        0,
+        0x0C,
+        0x01,
+        windows=(1, 0xFF90, 0xFF00),
+    ),
     # HyperXMicrophoneController/HyperXMicrophoneControllerDetect.cpp (interface 0)
     _Rule(VID_KINGSTON, 0x171F, "HyperX Quadcast S", HyperXQuadCastS, 0),
     _Rule(VID_HP, 0x0F8B, "HyperX Quadcast S", HyperXQuadCastS, 0),
@@ -1624,12 +1649,17 @@ RULES: List[_Rule] = [
 USB_IDS: List[Tuple[int, int]] = sorted({(r.vid, r.pid) for r in RULES})
 
 
-def _rule_matches(rule: _Rule, info: HidInfo) -> bool:
-    if rule.iface != -1 and info.interface != -1 and info.interface != rule.iface:
+def _rule_matches(rule: _Rule, info: HidInfo, platform: str = sys.platform) -> bool:
+    iface, page, usage = rule.iface, rule.page, rule.usage
+    if platform == "win32" and rule.windows is not None:
+        if not rule.windows:
+            return False
+        iface, page, usage = (*rule.windows, -1, -1)[:3]
+    if iface != -1 and info.interface != -1 and info.interface != iface:
         return False
-    if rule.page != -1 and not _has_usage_page(info.descriptor, rule.page):
+    if page != -1 and not _has_usage_page(info.descriptor, page):
         return False
-    if rule.usage != -1 and not _has_usage(info.descriptor, rule.usage):
+    if usage != -1 and not _has_usage(info.descriptor, usage):
         return False
     return True
 

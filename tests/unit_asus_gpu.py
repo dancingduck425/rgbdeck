@@ -5,6 +5,8 @@ import ctypes
 import os
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -165,6 +167,38 @@ card.light_writes.clear()
 drv.set_colors([0x00FF00] * 22)
 drv.wait()
 check(card.light_writes[0] == (0x8020, b"\x01"), "once it answers again, direct control is asked for afresh")
+
+# an effect asked for while colors are being written: the colors must not arrive after it and undo it
+
+
+class SlowLine:
+    """The card's own thread takes a moment between picking up its colors and getting hold of the line."""
+
+    def __init__(self, lock):
+        self.lock = lock
+
+    def __enter__(self):
+        if threading.current_thread() is drv._thread:
+            time.sleep(0.05)
+        self.lock.acquire()
+
+    def __exit__(self, *_):
+        self.lock.release()
+
+
+drv._line = SlowLine(drv._line)
+drv.set_colors([0x123456] * 22)
+time.sleep(0.02)
+drv.set_mode(static)
+drv.wait()
+check(card.mem[0x8020] == 0, "an effect is not undone by colors that were on their way")
+drv._line = drv._line.lock
+
+late = FakeCard()
+late.dead = True
+check(gpu.probe([late]) == [], "a card that does not answer yet is not listed")
+late.dead = False
+check(len(gpu.probe([late])) == 1, "and is found once it does")
 
 # many frames in a row: the newest one is what ends up on the card, and closing waits for it
 for i in range(200):

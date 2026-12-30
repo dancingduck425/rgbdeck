@@ -583,7 +583,62 @@ check(
     "QuadCast 2 S: save sequence",
 )
 
+silent = FakeHid()
+mic = hyperx.HyperXQuadCast2S(silent, info(0x03F0, 0x02B5, 1), "QuadCast 2 S")
+mic.REPLY_TIMEOUT = 0.01
+mic.SAVE_TIMEOUT = 0.01
+mic.set_colors(frame)
+check(len(silent.sent) == 1, f"QuadCast 2 S that answers nothing: one packet, not seven ({len(silent.sent)})")
+silent.sent.clear()
+try:
+    mic.set_mode(mic.device.modes[0], True)
+    check(False, "a save it did not confirm is reported")
+except DeviceError as e:
+    check("did not confirm" in str(e) and len(silent.sent) == 1, "a save it did not confirm is reported")
+stale = FakeHid(replies=[echo(bytes((9, 9)))] * 3 + [echo(bytes((0x44, 1)))])
+mic = hyperx.HyperXQuadCast2S(stale, info(0x03F0, 0x02B5, 1), "QuadCast 2 S")
+mic.REPLY_TIMEOUT = 0.05
+check(mic._xfer(bytes((0x44, 1, 6)) + bytes(61)), "QuadCast 2 S: other reports in between are skipped")
+
 # --- detection rules / probe() ------------------------------------------------------------------------------------
+# the interface each device is driven through, on Linux and on Windows (#ifdef _WIN32 in the *ControllerDetect.cpp)
+ff90, ff00 = bytes((0x06, 0x90, 0xFF)), bytes((0x06, 0x90, 0xFF, 0x0A, 0x00, 0xFF))
+
+
+def listens(vid, pid, iface, desc, platform):
+    here = HidInfo("x", vid, pid, "", iface, desc)
+    return any(hyperx._rule_matches(r, here, platform) for r in hyperx.RULES if (r.vid, r.pid) == (vid, pid))
+
+
+for vid, pid, linux, windows, desc in (
+    (0x0951, 0x16E5, 0, 3, b"\x05\x0c"),
+    (0x03F0, 0x0591, 0, 3, ff90),
+    (0x0951, 0x1734, 0, 3, b"\x05\x0c"),
+    (0x03F0, 0x038F, 0, 3, b"\x05\x0c"),
+    (0x0951, 0x1711, 0, 3, ff90),
+):
+    check(
+        listens(vid, pid, linux, desc, "linux")
+        and not listens(vid, pid, windows, desc, "linux")
+        and listens(vid, pid, windows, desc, "win32")
+        and not listens(vid, pid, linux, desc, "win32"),
+        f"{vid:04X}:{pid:04X}: interface {linux} on Linux, {windows} on Windows",
+    )
+mouse_page = bytes((0x05, 0x01, 0x09, 0x02))
+check(
+    listens(0x0951, 0x1727, 0, mouse_page, "linux")
+    and not listens(0x0951, 0x1727, 0, mouse_page, "win32")
+    and listens(0x0951, 0x1727, 3, ff90, "win32"),
+    "Pulsefire Haste: its mouse interface on Linux, the vendor one on Windows (Windows keeps the mouse to itself)",
+)
+check(
+    listens(0x0951, 0x1741, 1, ff00, "win32") and not listens(0x0951, 0x1741, 1, ff00, "linux"),
+    "Pulsefire Mat XL: the vendor interface on Windows",
+)
+check(
+    hyperx._usb_parent(r"\\?\HID#VID_0951&PID_16E5#7") == r"\\?\HID#VID_0951&PID_16E5#7",
+    "a Windows path is its own key",
+)
 check(
     (0x0951, 0x16E5) in hyperx.USB_IDS and (0x03F0, 0x02B5) in hyperx.USB_IDS and len(hyperx.USB_IDS) == 37,
     f"USB_IDS lists every PID ({len(hyperx.USB_IDS)})",
@@ -609,7 +664,7 @@ check(
 
 saved_enum, saved_hid = hyperx.enumerate_hid, hyperx.HidDevice
 try:
-    hyperx.enumerate_hid = lambda *a, **k: [HidInfo("/dev/hidraw77", 0x0951, 0x16E5, "x", 0, b"")]
+    hyperx.enumerate_hid = lambda *a, **k: [HidInfo("/dev/hidraw77", 0x0951, 0x16E5, "x", n, b"") for n in (0, 3)]
 
     class Boom:
         def __init__(self, path):
@@ -624,14 +679,15 @@ try:
             self.path = path
 
     hyperx.HidDevice = FakeOpen
+    right = 3 if sys.platform == "win32" else 0
     hyperx.enumerate_hid = lambda *a, **k: [
-        HidInfo("/dev/hidraw77", 0x0951, 0x16E5, "x", 0, b""),
+        HidInfo("/dev/hidraw77", 0x0951, 0x16E5, "x", right, b""),
         HidInfo("/dev/hidraw78", 0x0951, 0x16E5, "x", 1, b""),
     ]
     got = hyperx.probe()
     check(
         len(got) == 1 and got[0].device.name == "HyperX Alloy Origins" and got[0].device.type_name == "Keyboard",
-        "probe(): one driver for the interface-0 node of an Alloy Origins",
+        "probe(): one driver for the lighting interface of an Alloy Origins",
     )
 
     def raising(*a, **k):

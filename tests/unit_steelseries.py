@@ -229,6 +229,7 @@ check(
 )
 check([m.name for m in drv.device.modes] == ["Direct", "Rainbow Breathing"], "Aerox wireless modes")
 hid.clear()
+hid.replies = [b"\x61" + bytes(63)] * 20  # a mouse that is awake confirms every packet
 drv.set_colors([RED, GREEN, BLUE])
 check(
     hid.writes[0] == pad([0x00, 0x61, 0x01, 0x00, 255, 0, 0], 64),
@@ -289,12 +290,15 @@ drv.set_mode(drv.device.modes[1], save=False)
 check(hid.features == [pad([0x00, 0x26, 0x01, 0x00, 255, 255, 255], 64)], "Rival 5 Reactive white")
 hid.clear()
 drv.set_mode(drv.device.modes[2], save=False)
-check(hid.features == [pad([0x00, 0x22, 0xFF, 0x03], 64)], "Rival 5 Rainbow")
+check(
+    hid.features == [pad(p, 64) for p in ([0, 0x26], [0, 0x23, 0x64], [0x00, 0x22, 0xFF, 0x03])],
+    "Rival 5 Rainbow: Reactive off, its brightness, then the effect",
+)
 hid.clear()
 drv.set_mode(drv.device.modes[0], save=False)
 check(
-    hid.features[0] == pad([0x00, 0x26], 64) and len(hid.features) == 2,
-    "Rival 5 back to Direct disables reactive, no brightness resend",
+    hid.features[:2] == [pad([0x00, 0x26], 64), pad([0x00, 0x23, 0x64], 64)] and len(hid.features) == 3,
+    "Rival 5 back to Direct disables reactive and brings its brightness back",
 )
 
 # --- Apex 7: per-key frame ---------------------------------------------------------------------------
@@ -379,9 +383,25 @@ check(
     "Apex brightness read back (7/10)",
 )
 m = drv.device.zones[0].matrix
+leds = drv.device.led_names
 check(
-    m[0][17] == 111 and m[1][18] == NO_LED and m[5][18] == NO_LED and m[0][0] == 37,
+    leds[m[0][17]] == ss.APEX_LED_NAMES[111]
+    and m[1][18] == NO_LED
+    and m[5][18] == NO_LED
+    and leds[m[0][0]] == "Key: Escape",
     "TKL SKU patch: media key at Pause, numpad gone",
+)
+check(
+    len(leds) == len(drv.device.colors) < 100 and not any("Number Pad" in n for n in leds),
+    f"a board without a number pad has no lights there either ({len(leds)} keys)",
+)
+hid.clear()
+drv.set_colors([RED if n == "Key: Up Arrow" else GREEN for n in leds])
+sent = {hid.features[0][i]: hid.features[0][i + 1 : i + 4] for i in range(3, 3 + 4 * 112, 4)}
+up = ss.APEX_KEYS[ss.APEX_LED_NAMES.index("Key: Up Arrow")]
+check(
+    sent[up] == b"\xff\0\0" and sum(v == b"\xff\0\0" for v in sent.values()) == 1,
+    "and every color still lands on its own key",
 )
 hid.clear()
 ob = drv.device.modes[1]
@@ -597,6 +617,77 @@ try:
     )
 finally:
     ss.enumerate_hid, ss.HidDevice = orig_enum, orig_hid
+
+# --- things that went wrong before ---------------------------------------------------------------------
+from rgbdeck.models import DeviceError  # noqa: E402
+
+
+class Refuses(FakeHid):
+    def send_feature(self, data):
+        raise DeviceError("stalled")
+
+
+mouse = ss.Aerox5Mouse(Refuses(), 0x1850, "SteelSeries Aerox 5 Wired", "/dev/hidraw4")
+mouse.set_colors([RED] * 4)
+check(len(mouse.hid.writes) == 5, "an Aerox 5 that refuses the start-up packet still gets its colors")
+check(not mouse.device.modes[0].can_save, "Direct offers no Save on an Aerox: it would not keep it")
+check(ss.Rival3Mouse(FakeHid(), 0x184C, "Rival 3", "x").device.modes[0].can_save, "on a Rival 3 it does")
+
+clock = [50.0]
+ss.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(lambda s: None)})
+
+
+class Asleep(FakeHid):
+    def read(self, size=64, timeout=0.5):
+        if self.replies:
+            return self.replies.pop(0)
+        clock[0] += timeout
+        return None
+
+
+hid = Asleep()
+mouse = ss.AeroxWirelessMouse(hid, 0x1852, "SteelSeries Aerox 5 Wireless", "x", ss.AEROX_5_WIRELESS)
+before = clock[0]
+for _ in range(20):
+    mouse.set_colors([RED, GREEN, BLUE])
+check(clock[0] - before <= 0.5, f"a sleeping wireless mouse: twenty frames cost {clock[0] - before:.2f} s, not 20")
+check(mouse.current_brightness is None, "and its brightness does not count as set")
+
+rival = ss.Rival3Mouse(FakeHid(), 0x184C, "Rival 3", "x")
+rival.hid.clear()
+rival.set_mode(rival.device.mode_named("Breathing"))
+check(rival.hid.writes[0][7] == 0x64, "Rival 3 Breathing is not sent with brightness 0")
+check(
+    [
+        len(ss.RivalMouse(FakeHid(), 1, "x", "x", p).device.modes)
+        for p in (ss.RIVAL_100, ss.RIVAL_300, ss.RIVAL_600, ss.RIVAL_650, ss.RIVAL_700)
+    ]
+    == [2, 2, 1, 1, 1],
+    "Pulsate only where a command for it is known",
+)
+new = FakeHid(replies=[b"\x90" + b"1.19.7" + bytes(57), b"1.2.0" + bytes(59)])
+check(
+    ss.ApexKeyboard(new, 0x1614, "Apex Pro TKL", "x").quirk == ss.APEX_GEN3,
+    "Apex Pro TKL on new firmware: the new protocol",
+)
+old = FakeHid(replies=[b"\x90" + b"1.19.6" + bytes(57), b"1.2.0" + bytes(59)])
+check(ss.ApexKeyboard(old, 0x1614, "Apex Pro TKL", "x").quirk == ss.APEX_GEN1, "on old firmware the old one")
+board = ss.ApexKeyboard(FakeHid(), 0x1620, "Apex 9 Mini", "x").device
+check(len(board.led_names) < 80, f"a Mini that does not say what it is is still a Mini ({len(board.led_names)} keys)")
+
+nova = ss.ArctisNova3Headset(FakeHid(), 0x12EC, "Nova 3", "x")
+for i in range(48):
+    clock[0] += 1 / 24
+    nova.set_colors([i, i])
+stores = sum(w[:2] == b"\x06\x09" for w in nova.hid.writes)
+check(stores <= 3, f"Arctis Nova 3: two seconds of animation store {stores} times, not 48")
+nova.hid.clear()
+nova.keepalive()
+nova.keepalive()
+check([w[0x2D] for w in nova.hid.writes if w[1] == 0xAA] == [47, 47], "and the last color arrives, once")
+lone = HidInfo("x", 0x1038, 0x1710, "", -1, b"")
+check(ss._matches(lone, 0, None) and not ss._matches(lone, 3, None), "a device with one unnumbered interface")
+check(ss._matches(HidInfo("x", 0x1038, 0x1850, "", -1, b"\x06\xc0\xff"), 3, 0xFFC0), "or one known by its page")
 
 print()
 if fails:

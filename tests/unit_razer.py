@@ -543,5 +543,90 @@ check(
     "paired device talks through the dock with its own transaction id",
 )
 
+# ----------------------------------------------------------------------------------------------- busy, silent, asleep
+clock = [100.0]
+razer.time = type("T", (), {"monotonic": staticmethod(lambda: clock[0]),
+                            "sleep": staticmethod(lambda s: clock.__setitem__(0, clock[0] + s))})  # fmt: skip
+
+
+class Moody(FakeHid):
+    """status: what the device answers with; reads that fail are counted down in `bad`."""
+
+    status, bad, busy = 0x02, 0, 0
+
+    def get_feature(self, report_id, size):
+        clock[0] += 0.001
+        if self.bad:
+            self.bad -= 1
+            raise DeviceError("read failed")
+        r = bytearray(super().get_feature(report_id, size))
+        if self.busy:
+            self.busy -= 1
+            return bytes([*r[:1], 0x01, *r[2:9]]) + bytes(size - 9)
+        r[1] = self.status if r[1] == 0x02 else r[1]
+        return bytes(r)
+
+
+hid = Moody(layout=3)
+hid.bad = 1
+drv = RazerDevice(hid, 0x0241, "/dev/hidrawX")
+check(drv.device.version == "v1.7", "one failed read does not lose the device")
+hid = Moody(layout=3)
+hid.busy = 7
+drv = RazerDevice(hid, 0x0241, "/dev/hidrawX")
+check(
+    "QWERTZ" in drv.device.description and drv.device.version == "v1.7", "an answer that says busy is not read as data"
+)
+
+hid = Moody()
+mouse = RazerDevice(hid, PIDS["DEATHADDER_V2_PRO_WIRED"], "/dev/hidrawX", wait_for_response=True)
+n = len(mouse.device.led_names)
+mouse.set_colors([0x0000FF] * n)
+for status, what in ((0x01, "busy for good"), (0x04, "asleep")):
+    hid.status = status
+    mouse._quiet_until = 0
+    mouse.set_colors([0x00FF00] * n)
+    before, count = clock[0], len(hid.sent)
+    for _ in range(20):
+        mouse.set_colors([0x00FF00] * n)
+    check(
+        clock[0] - before < 0.2 and len(hid.sent) == count,
+        f"{what}: twenty frames cost {clock[0] - before:.2f} s and no traffic",
+    )
+hid.status = 0x02
+hid.sent.clear()
+mouse._keepalive()
+check(hid.sent == [], "left alone for a moment")
+clock[0] += 2.1
+mouse._keepalive()
+frames = [r for r in hid.sent if (r[7], r[8]) == (0x0F, 0x03)]
+check(frames and frames[-1][14:17] == b"\x00\xff\x00" and not mouse._missed, "then it gets the color it missed")
+hid.sent.clear()
+clock[0] += 5
+mouse._keepalive()
+check(hid.sent == [], "and nothing more while all is well")
+hid.fail = True
+try:
+    mouse.set_colors([1] * n)
+    check(False, "a device that is gone is an error")
+except DeviceError:
+    check(True, "a device that is gone is an error")
+
+blade = RazerDevice(Moody(), 0x0270, "/dev/hidrawX")
+check(blade.keepalive_interval <= 2 and blade.needs_keepalive, "Blade 14: spoken to often enough to stay lit")
+check(not hasattr(RazerDevice(Moody(), 0x0241, "/dev/hidrawX"), "keepalive"), "a wired keyboard needs none of that")
+old = RazerDevice(Moody(), 0x0043, "/dev/hidrawX").device
+br = old.mode_named("Breathing")
+check(
+    not any(m.has_brightness for m in old.modes) and br.colors_max == 1 and not br.flags & 0x80,
+    "DeathAdder Chroma: no settings it does not have",
+)
+nommo = DEVICES[0x0517]
+check(
+    razer.detect_rules(nommo, "linux") == [(0, 1, 0)] and razer.detect_rules(nommo, "win32") == [(1, 1, 3)],
+    "Nommo Chroma: another interface on Windows",
+)
+check(razer.detect_rules(DEVICES[0x0241], "win32") == DEVICES[0x0241]["detect"], "the others: the same everywhere")
+
 print("\nALL PASSED" if not fails else "\nFAILURES: " + str(fails))
 sys.exit(1 if fails else 0)

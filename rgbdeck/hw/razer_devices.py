@@ -1392,6 +1392,7 @@ LAYOUTS = {
 
 # pid -> device entry.  detect: (usb interface or None, hid usage page or None, hid usage or None) rules,
 # any of which may match the hidraw node (RazerControllerDetect.cpp REGISTER_HID_DETECTOR_*).
+# detect_windows, where present, replaces it there.
 DEVICES = {
     0x0241: {
         "name": "Razer BlackWidow 2019",
@@ -3969,6 +3970,7 @@ DEVICES = {
         ],
         "layout": None,
         "detect": [(0, 1, 0)],
+        "detect_windows": [(1, 1, 3)],
     },
     0x0518: {
         "name": "Razer Nommo Pro",
@@ -3984,6 +3986,7 @@ DEVICES = {
         ],
         "layout": None,
         "detect": [(0, 1, 0)],
+        "detect_windows": [(1, 1, 3)],
     },
     0x0F13: {
         "name": "Lian Li O11 Dynamic - Razer Edition",

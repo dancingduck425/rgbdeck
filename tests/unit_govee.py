@@ -108,7 +108,7 @@ class FakeLight(threading.Thread):
                 if cmd == "turn":
                     self.on = bool(data["value"])
                 elif cmd == "brightness":
-                    self.brightness = data["value"]
+                    self.brightness, self.on = data["value"], True  # an H618F that is off comes on for this
                 elif cmd == "colorwc":
                     self.kelvin = data["colorTemInKelvin"]
                     if not self.kelvin:
@@ -294,6 +294,51 @@ client.update_leds(dev, [BLUE] * 15)
 client.wait_idle()
 settle(0.6)
 check(light.on and light.color == (0, 0, 255), "light switched off behind our back comes on again")
+
+# --- ... but the frames of an animation or a typing effect do not: they leave power and brightness alone
+gl.ASK_EVERY = 0.3
+settle(0.5)
+
+
+def frames(seconds, color=lambda i: rgb_to_u32(200, i % 250, 0)):
+    end, i = time.monotonic() + seconds, 0
+    while time.monotonic() < end:
+        client.update_leds(dev, [color(i)] * 15, passing=True)
+        time.sleep(0.03)
+        i += 7
+
+
+frames(0.4)
+check(light.on and light.color[0] == 200, f"an animation is shown while the light is on ({light.color})")
+frames(0.3, lambda i: BLACK)
+check(light.on, "a dark moment in an animation does not switch it off")
+settle(0.5)
+light.on = False  # by phone
+t = time.monotonic()
+frames(1.2)
+settle(0.6)
+check(not light.on, f"switched off by phone, it stays off while an animation runs ({light.cmds(t)[:6]})")
+settle(1.0)
+t = time.monotonic()
+frames(0.1)  # one key press after a quiet minute
+settle(0.6)
+check(not light.on and "turn" not in light.cmds(t), f"and when a key is pressed later ({light.cmds(t)})")
+light.on, light.brightness = True, 30
+frames(1.0)
+settle(0.6)
+check(
+    light.color[0] == 200 and light.brightness == 30,
+    f"switched on again it plays along, as dim as it was set ({light.brightness}%)",
+)
+light.on = False
+settle(0.4)
+client.update_leds(dev, [GREEN] * 15)
+client.update_leds(dev, [RED] * 15, passing=True)  # so soon that it takes the other one's place
+settle(0.6)
+check(light.on and light.brightness == 100, "a color somebody chose switches it on, even with a frame right behind it")
+gl.ASK_EVERY = 5.0
+client.update_leds(dev, [BLUE] * 15)
+settle(0.6)
 
 # --- fewer LEDs than segments: each LED covers a run of segments
 client.resize_zone(dev, 0, 5)

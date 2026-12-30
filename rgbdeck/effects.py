@@ -249,60 +249,93 @@ def find_keyboard_events(name_hint: str = "") -> List[str]:
     if sys.platform == "win32":
         return ["global keyboard hook"]
     hint = "".join(ch for ch in name_hint.lower() if ch.isalnum())
-    found = []
+    found: List[str] = []
+    everything: List[str] = []
     for p in sorted(glob.glob("/dev/input/by-id/*-event-kbd")):
         base = "".join(ch for ch in os.path.basename(p).lower() if ch.isalnum())
-        if not hint or any(tok in base for tok in (hint[:12], hint.split("rgb")[0][:10])):
+        everything.append(os.path.realpath(p))
+        if not hint or any(tok and tok in base for tok in (hint[:12], hint.split("rgb")[0][:10])):
             found.append(os.path.realpath(p))
-    return found
+    return found or everything  # its name says nothing we know: any keyboard is better than none
 
 
 class EvdevKeyListener(threading.Thread):
-    """Reads key-down events from evdev nodes; calls on_key(led_name) from the thread."""
+    """Reads key-down events from evdev nodes; calls on_key(led_name) from the thread. A keyboard that is
+    unplugged does not end it: the others go on, and the nodes are looked for again every few seconds."""
 
-    def __init__(self, paths: List[str], on_key: Callable[[str], None]):
-        super().__init__(daemon=True)
+    LOOK_AGAIN = 3.0
+
+    def __init__(self, paths: List[str], on_key: Callable[[str], None], find: Optional[Callable] = None):
+        super().__init__(name="rgbdeck-keys", daemon=True)
         self.paths = paths
         self.on_key = on_key
-        self._stop = threading.Event()
+        self._find = find or (lambda: self.paths)
+        self._quit = threading.Event()  # not "_stop": that is a method of Thread, needed by join()
         self.names = _evdev_code_names()
         self.ok = False
         self.error = ""
 
-    def run(self):
-        fds = []
-        for p in self.paths:
+    def _open_missing(self, fds: Dict[str, int]):
+        for p in self._find() or self.paths:
+            if p in fds:
+                continue
             try:
-                fds.append(os.open(p, os.O_RDONLY | os.O_NONBLOCK))
+                fds[p] = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
             except OSError as e:
                 self.error = f"{p}: {e}"
-        if not fds:
-            return
-        self.ok = True
+        self.ok = bool(fds)
+
+    def run(self):
+        fds: Dict[str, int] = {}
         try:
-            while not self._stop.is_set():
-                r, _, _ = select.select(fds, [], [], 0.25)
-                for fd in r:
+            self._open_missing(fds)
+            looked = time.monotonic()
+            while not self._quit.is_set():
+                if time.monotonic() - looked >= self.LOOK_AGAIN:
+                    self._open_missing(fds)
+                    looked = time.monotonic()
+                if not fds:
+                    self._quit.wait(0.25)
+                    continue
+                poll = select.poll()
+                for fd in fds.values():
+                    poll.register(fd, select.POLLIN)
+                ready = {fd for fd, _what in poll.poll(250)}
+                for p, fd in list(fds.items()):
+                    if fd not in ready:
+                        continue
                     try:
                         data = os.read(fd, _EV_SIZE * 64)
                     except BlockingIOError:
                         continue
-                    except OSError:
-                        self.ok = False
-                        return
-                    for off in range(0, len(data) - _EV_SIZE + 1, _EV_SIZE):
-                        _s, _us, etype, code, value = struct.unpack_from(_EV_FMT, data, off)
-                        if etype == EV_KEY and value == 1:
-                            kname = self.names.get(code)
-                            led = KEYMAP.get(kname or "")
-                            if led:
-                                self.on_key(ALIASES.get(led, led))
+                    except OSError as e:  # unplugged
+                        self.error = f"{p}: {e}"
+                        os.close(fds.pop(p))
+                        self.ok = bool(fds)
+                        continue
+                    self._events(data)
+        except Exception as e:  # noqa: BLE001 - reported under the effect chips
+            log.exception("reading key presses stopped")
+            self.error = str(e)
         finally:
-            for fd in fds:
+            self.ok = False
+            for fd in fds.values():
                 os.close(fd)
 
+    def _events(self, data: bytes):
+        for off in range(0, len(data) - _EV_SIZE + 1, _EV_SIZE):
+            _s, _us, etype, code, value = struct.unpack_from(_EV_FMT, data, off)
+            if etype != EV_KEY or value != 1:
+                continue
+            led = KEYMAP.get(self.names.get(code) or "")
+            if led:
+                try:
+                    self.on_key(ALIASES.get(led, led))
+                except Exception:  # noqa: BLE001 - one odd key must not end the effect
+                    log.exception("typing effect failed on %s", led)
+
     def stop(self):
-        self._stop.set()
+        self._quit.set()
 
 
 # Windows: a low-level keyboard hook. Set-1 scan codes equal Linux key codes for every non-extended key;
@@ -338,7 +371,7 @@ _WIN_HIGH_SCANCODES = {
     0x79: 92,  # Henkan
     0x7B: 94,  # Muhenkan
     0x7D: 124,  # Yen
-    0x7E: 95,  # KP , (Brazilian)
+    0x7E: 121,  # KP , (Brazilian)
 }
 
 
@@ -357,7 +390,7 @@ def win_scancode_to_evdev(scancode: int, extended: bool, vk: int) -> int:
 class WindowsKeyListener(threading.Thread):
     """WH_KEYBOARD_LL hook in its own message-loop thread; calls on_key(led_name) from that thread."""
 
-    def __init__(self, paths: List[str], on_key: Callable[[str], None]):
+    def __init__(self, paths: List[str], on_key: Callable[[str], None], find: Optional[Callable] = None):  # noqa: ARG002
         super().__init__(daemon=True)
         self.paths = paths or ["global keyboard hook"]
         self.on_key = on_key
@@ -400,14 +433,17 @@ class WindowsKeyListener(threading.Thread):
         user32.PeekMessageW.argtypes = (ctypes.POINTER(wt.MSG), ctypes.c_void_p, wt.UINT, wt.UINT, wt.UINT)
         user32.PostThreadMessageW.argtypes = (wt.DWORD, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
         kernel32.GetCurrentThreadId.restype = wt.DWORD
-        down = set()
+        down: Dict[int, float] = {}  # key held down -> when it was last reported
 
         def proc(n_code, w_param, l_param):
             if n_code >= 0:
                 kb = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
                 if w_param in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    if kb.vkCode not in down:  # auto-repeat arrives as more key-downs
-                        down.add(kb.vkCode)
+                    now = time.monotonic()
+                    held, down[kb.vkCode] = down.get(kb.vkCode), now
+                    # Auto-repeat arrives as more key-downs, at most a second apart. After a longer silence it is a
+                    # new press: its key-up went to the lock screen or an elevated window, where hooks see nothing.
+                    if held is None or now - held > 1.1:
                         code = win_scancode_to_evdev(kb.scanCode, bool(kb.flags & LLKHF_EXTENDED), kb.vkCode)
                         led = KEYMAP.get(self.names.get(code) or "")
                         if led:
@@ -416,7 +452,7 @@ class WindowsKeyListener(threading.Thread):
                             except Exception:
                                 pass
                 elif w_param in (WM_KEYUP, WM_SYSKEYUP):
-                    down.discard(kb.vkCode)
+                    down.pop(kb.vkCode, None)
             return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
         self._proc = HOOKPROC(proc)  # keep a reference: the hook must outlive this frame
@@ -550,13 +586,23 @@ class EffectEngine:
         self._ripples: List[_Ripple] = []
         self._glows: List[_Glow] = []
         self._lock = threading.Lock()
-        self._idle_sent = True
+        self._idle_sent = False  # the first frame, and every new background, is shown without a key press
         self._hue = random.random()
         n = max(positions) + 1 if positions else 0
         self._n = n
         xs = [p[0] for p in positions.values()] or [0]
         ys = [p[1] for p in positions.values()] or [0]
         self._extent = math.hypot(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+
+    def set_background(self, colors: List[int]):
+        """The look underneath has changed: show it, also while nobody is typing."""
+        if colors != self.background:
+            self.background = list(colors)
+            self._idle_sent = False
+
+    def refresh(self):
+        """The settings have changed: draw once more, also while nobody is typing."""
+        self._idle_sent = False
 
     # ---- input -----------------------------------------------------------------
     def key_pressed(self, led_name: str):
@@ -637,6 +683,7 @@ class EffectEngine:
             self._glows = [g for g in self._glows if now - g.t0 <= glow_life]
             ripples = list(self._ripples)
             glows = list(self._glows)
+        count = max(self._n, len(self.background))  # LEDs that are not drawn anywhere still need a color
         if not ripples and not glows:
             if self._idle_sent:
                 return None
@@ -644,11 +691,11 @@ class EffectEngine:
             return (
                 list(self.background)
                 if s.background == "colors"
-                else [rgb_to_u32(*(int(c) for c in self._bg(i))) for i in range(self._n)]
+                else [rgb_to_u32(*(int(c) for c in self._bg(i))) for i in range(count)]
             )
         self._idle_sent = False
         frame = []
-        for led in range(self._n):
+        for led in range(count):
             pos = self.positions.get(led)
             r, g, b = self._bg(led)
             if pos is not None:

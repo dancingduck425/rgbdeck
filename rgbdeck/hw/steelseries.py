@@ -40,6 +40,7 @@ Color values are RGB Deck u32: r | g << 8 | b << 16.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -56,6 +57,7 @@ from rgbdeck.models import (
     NO_LED,
     Device,
     DeviceError,
+    DeviceGone,
     Mode,
     Zone,
     rgb_to_u32,
@@ -133,6 +135,16 @@ class _SteelSeriesDriver:
             list(led_names),
             [0] * len(led_names),
         )
+
+    def _optional_feature(self, data: bytes):
+        """A start-up packet. Lighting works through other reports, so a device (or a Windows collection) that
+        refuses this one is no reason to leave the device out."""
+        try:
+            self.hid.send_feature(data)
+        except DeviceGone:
+            raise
+        except DeviceError as e:
+            log.info("%s: start-up packet refused, going on without it (%s)", self.name, e)
 
     def _read(self, size: int = 64, timeout: float = 0.25) -> Optional[bytes]:
         try:
@@ -218,6 +230,8 @@ class RivalMouse(_SteelSeriesDriver):
                 color_mode=MODE_COLORS_PER_LED,
             ),
         ]
+        if proto not in (RIVAL_100, RIVAL_300):
+            del modes[1]  # no effect command is known for the others
         self.device = self._make_device(modes, zones, [n for n, _v in leds], version)
 
     def _send(self, payload: Sequence[int], size: int):
@@ -329,11 +343,15 @@ class _MouseControllerBase(_SteelSeriesDriver):
 
     description = "SteelSeries Mouse Device"
 
+    stores_direct = True  # does the save command keep the colors?
+
     def _rival3_modes(self, available: Sequence[int]) -> List[Mode]:
         table = {
             MOUSE_EFFECT_DIRECT: (
                 "Direct",
-                MODE_FLAG_HAS_PER_LED_COLOR | MODE_FLAG_HAS_BRIGHTNESS | MODE_FLAG_MANUAL_SAVE,
+                MODE_FLAG_HAS_PER_LED_COLOR
+                | MODE_FLAG_HAS_BRIGHTNESS
+                | (MODE_FLAG_MANUAL_SAVE if self.stores_direct else 0),
                 dict(
                     brightness_min=0,
                     brightness_max=MOUSE_BRIGHTNESS_MAX,
@@ -368,13 +386,15 @@ class _MouseControllerBase(_SteelSeriesDriver):
 
     def set_colors(self, colors: List[int]):
         mode = self.device.current_mode
+        brightness = mode.brightness if mode.has_brightness else MOUSE_BRIGHTNESS_MAX
         for value, col in zip(self.led_values, colors):
-            self._set_color(value, *u32_to_rgb(col), mode.brightness)
+            self._set_color(value, *u32_to_rgb(col), brightness)
         self.device.colors[: len(colors)] = list(colors)[: len(self.led_values)]
         self._set_light_effect_all(mode.value - mode.speed)  # DeviceUpdateLEDs() ends with DeviceUpdateMode()
 
     def set_mode(self, mode: Mode, save: bool = False):
         self.device.active_mode = mode.index
+        self.current_brightness: Optional[int] = None  # say it again: the mouse may have been without power
         if mode.color_mode == MODE_COLORS_PER_LED:
             self.set_colors(self.device.colors)
         else:
@@ -430,13 +450,14 @@ class Aerox3Mouse(_MouseControllerBase):
     """Aerox 3 Wired (0x1836) — SteelSeriesAerox3Controller.cpp, interface 3 / usage page 0xFFC0."""
 
     PKT = 65
+    stores_direct = False  # the colors are not among the settings it keeps
     LEDS = [("Front", 0), ("Middle", 1), ("Rear", 2)]
 
     def __init__(self, hid: HidDevice, pid: int, name: str, path: str):
         super().__init__(hid, pid, name, path)
         self.led_values = [v for _n, v in self.LEDS]
         self.current_brightness: Optional[int] = None
-        self.hid.send_feature(_pad([0x00, 0x2D], self.PKT))  # SendInit()
+        self._optional_feature(_pad([0x00, 0x2D], self.PKT))  # SendInit()
         version = self._firmware_version()
         self.device = self._make_device(
             self._rival3_modes((MOUSE_EFFECT_DIRECT,)),
@@ -467,13 +488,14 @@ class Aerox5Mouse(_MouseControllerBase):
     """Aerox 5 Wired (0x1850) — SteelSeriesAerox5Controller.cpp, interface 3 / usage page 0xFFC0."""
 
     PKT = 65
+    stores_direct = False  # the colors are not among the settings it keeps
     LEDS = [("Front", 0), ("Middle", 1), ("Rear", 2), ("Reactive", 3)]
 
     def __init__(self, hid: HidDevice, pid: int, name: str, path: str):
         super().__init__(hid, pid, name, path)
         self.led_values = [v for _n, v in self.LEDS]
         self.current_brightness: Optional[int] = None
-        self.hid.send_feature(_pad([0x00, 0x2D], self.PKT))  # SendInit()
+        self._optional_feature(_pad([0x00, 0x2D], self.PKT))  # SendInit()
         version = _aerox_firmware_version(self, self.PKT)
         self.device = self._make_device(
             self._rival3_modes((MOUSE_EFFECT_DIRECT,)),
@@ -530,7 +552,9 @@ class AeroxWirelessMouse(_MouseControllerBase):
     by a read-back. Brightness is sent in 10 steps (brightness // 10)."""
 
     PKT = 64
+    stores_direct = False  # the colors are not among the settings it keeps
     WIRELESS_FLAG = 0x40
+    QUIET = 2.0  # seconds without waiting for answers after one did not come
     WIRELESS = {
         AEROX_3_WIRELESS,
         AEROX_3_GEN2_WIRELESS,
@@ -547,6 +571,7 @@ class AeroxWirelessMouse(_MouseControllerBase):
         super().__init__(hid, pid, name, path)
         self.proto = proto
         self.current_brightness: Optional[int] = None
+        self._silent_until = 0.0
         if proto in (AEROX_9_WIRELESS, AEROX_9_WIRELESS_WIRED):
             leds, modes = self.AEROX_9_LEDS, (MOUSE_EFFECT_DIRECT, MOUSE_EFFECT_RAINBOW_BREATHING)
         elif proto == RIVAL_3_WIRELESS:
@@ -554,7 +579,7 @@ class AeroxWirelessMouse(_MouseControllerBase):
         else:
             leds, modes = self.AEROX_3_LEDS, (MOUSE_EFFECT_DIRECT, MOUSE_EFFECT_RAINBOW_BREATHING)
         self.led_values = [v for _n, v in leds]
-        self.hid.send_feature(_pad([0x00, 0x2D], self.PKT))  # SendInit()
+        self._optional_feature(_pad([0x00, 0x2D], self.PKT))  # SendInit()
         version = _aerox_firmware_version(self, self.PKT)
         self.device = self._make_device(
             self._rival3_modes(modes), _single_zones([n for n, _v in leds]), [n for n, _v in leds], version
@@ -564,12 +589,20 @@ class AeroxWirelessMouse(_MouseControllerBase):
     def is_wireless(self) -> bool:
         return self.proto in self.WIRELESS
 
-    def _write_buffer(self, buf: bytearray):
-        if self.is_wireless:
-            buf[1] |= self.WIRELESS_FLAG
+    def _write_buffer(self, buf: bytearray) -> bool:
+        """True if the mouse confirmed it (on a cable: if it was sent). A mouse that is asleep confirms nothing; the
+        quarter of a second that costs is spent once every two seconds, not for every light of every frame."""
+        if not self.is_wireless:
+            self.hid.write(bytes(buf))
+            return True
+        buf[1] |= self.WIRELESS_FLAG
         self.hid.write(bytes(buf))
-        if self.is_wireless:
-            self._read(self.PKT, 0.25)  # read-back required in wireless mode
+        if time.monotonic() < self._silent_until:
+            return False
+        if self._read(self.PKT, 0.25):  # read-back required in wireless mode
+            return True
+        self._silent_until = time.monotonic() + self.QUIET
+        return False
 
     def _set_color(self, zone_id: int, r: int, g: int, b: int, brightness: int):
         buf = bytearray(self.PKT)
@@ -587,8 +620,7 @@ class AeroxWirelessMouse(_MouseControllerBase):
         if steps != self.current_brightness:
             b2 = bytearray(self.PKT)
             b2[1], b2[2] = 0x23, steps
-            self._write_buffer(b2)
-            self.current_brightness = steps
+            self.current_brightness = steps if self._write_buffer(b2) else None
 
     def _set_light_effect_all(self, effect: int):
         if self.proto == RIVAL_3_WIRELESS:
@@ -626,7 +658,7 @@ class Rival5Mouse(_SteelSeriesDriver):
 
     def __init__(self, hid: HidDevice, pid: int, name: str, path: str):
         super().__init__(hid, pid, name, path)
-        self.current_brightness = 0xFF
+        self.current_brightness: Optional[int] = None
         modes = [
             Mode(
                 0,
@@ -694,13 +726,16 @@ class Rival5Mouse(_SteelSeriesDriver):
 
     def set_mode(self, mode: Mode, save: bool = False):
         self.device.active_mode = mode.index
+        self.current_brightness = None
         if mode.value == MOUSE_EFFECT_REACTIVE:
             r, g, b = u32_to_rgb(mode.colors[0]) if mode.colors else (255, 255, 255)
             self._feature([0x00, 0x26, 0x01, 0x00, r, g, b])
         elif mode.value == MOUSE_EFFECT_RAINBOW:
+            self._feature([0x00, 0x26])  # leaving Reactive must disable it
+            self._set_brightness(mode.brightness & 0xFF)
             self._feature([0x00, 0x22, 0xFF, 0x03])
         else:
-            self._feature([0x00, 0x26])  # leaving Reactive must disable it
+            self._feature([0x00, 0x26])
             self.set_colors(self.device.colors)
         # Rival 5 has no save command in OpenRGB
 
@@ -1117,6 +1152,8 @@ APEX_SKU_PATCHES: Dict[str, _Patch] = {
     "64660": ([], [], {}),
     "64740": (APEX_TKL_REGION, [], {}),
     "64742": (APEX_TKL_REGION, APEX_ISO_REGION, APEX_NOR_KEYNAMES),
+    "64741": (APEX_TKL_REGION, APEX_ISO_REGION, APEX_UK_KEYNAMES),  # these two are what APEX_GEN3_REGION_SKUS
+    "64744": (APEX_TKL_REGION, APEX_ISO_REGION, APEX_UK_KEYNAMES),  # makes of the board's own region code
     "64743": (APEX_TKL_REGION, APEX_ISO_REGION, APEX_UK_KEYNAMES),
     "64745": (APEX_TKL_REGION, APEX_JP_REGION, APEX_JP_KEYNAMES),
     "64871": (APEX_TKL_REGION, [], {}),
@@ -1184,6 +1221,17 @@ def apex_led_names_for_sku(sku: str) -> List[str]:
     return names
 
 
+def apex_keys_for_sku(sku: str) -> Tuple[List[int], List[List[int]]]:
+    """The keys this board has, as positions in APEX_KEYS, and its matrix counting only those. A board without a
+    number pad would be shown with one otherwise, and animations would run across keys that are not there."""
+    full, own = apex_matrix_for_sku(""), apex_matrix_for_sku(sku)
+    has = {v for row in own for v in row}
+    gone = {v for row in full for v in row} - has
+    keep = [i for i in range(len(APEX_LED_NAMES)) if i not in gone]
+    place = {led: i for i, led in enumerate(keep)}
+    return keep, [[place.get(v, NO_LED) for v in row] for row in own]
+
+
 def _extract_version(s: str) -> str:
     parts = s.split(".")
     if len(parts) >= 3:
@@ -1234,6 +1282,19 @@ APEX_WIRELESS_PIDS = {
     PID_APEX_PRO_TKL_2023_WL_1,
     PID_APEX_PRO_TKL_2023_WL_2,
 }
+# what a compact board is taken for when its serial number says nothing: the US layout of the same size
+APEX_DEFAULT_SKU = {
+    PID_APEX_7_TKL: "64646",
+    PID_APEX_9_TKL: "64847",
+    PID_APEX_9_MINI: "64837",
+    PID_APEX_PRO_TKL: "64734",
+    PID_APEX_PRO_TKL_2023: "64856",
+    PID_APEX_PRO_TKL_2023_WL_1: "64865",
+    PID_APEX_PRO_TKL_2023_WL_2: "64865",
+    PID_APEX_PRO_TKL_GEN3: "64740",
+    PID_APEX_PRO_TKL_GEN3_WL_1: "64740",
+    PID_APEX_PRO_TKL_GEN3_WL_2: "64740",
+}
 APEX_GEN3_REGION_SKUS = {0x1: "64740", 0x3: "64741", 0x4: "64743", 0x6: "64744", 0xA: "64742", 0xD: "64745"}
 
 
@@ -1271,9 +1332,13 @@ class ApexKeyboard(_SteelSeriesDriver):
             Mode(0, "Direct", APEX_MODE_DIRECT, MODE_FLAG_HAS_PER_LED_COLOR, color_mode=MODE_COLORS_PER_LED),
             onboard,
         ]
+        if sku not in APEX_SKU_PATCHES:
+            sku = APEX_DEFAULT_SKU.get(pid, sku)
+        self.keep, matrix = apex_keys_for_sku(sku)
         names = apex_led_names_for_sku(sku)
+        names = [names[i] for i in self.keep]
         n = len(names)
-        zones = [Zone(0, "Keyboard", ZONE_MATRIX, n, n, n, apex_matrix_for_sku(sku), 0)]
+        zones = [Zone(0, "Keyboard", ZONE_MATRIX, n, n, n, matrix, 0)]
         self.device = self._make_device(modes, zones, names, version, serial)
 
     # ---- control packets ---------------------------------------------------------------------
@@ -1321,16 +1386,12 @@ class ApexKeyboard(_SteelSeriesDriver):
     def _send_initialization(self):
         if self.pid in (PID_APEX_PRO_TKL, PID_APEX_9_TKL, PID_APEX_9_MINI):
             # firmware >= 1.19.7 switched these boards to the 2023/Gen3 protocol
-            ver = self._get_version()[5:]
-            try:
-                major, minor, patch = (int(x) for x in ver.split(".")[:3])
-            except ValueError:
-                major = minor = patch = -1
-            if major > 1 or (major == 1 and (minor > 19 or (minor == 19 and patch >= 7))):
+            found = re.match(r"KBD:\s*(\d+)\.(\d+)\.(\d+)", self._get_version())  # " / LED: 1.2.3" may follow
+            if found and tuple(int(x) for x in found.groups()) >= (1, 19, 7):
                 self.quirk = APEX_GEN3
         if self.quirk >= APEX_GEN3:
             self.reset_cmd = APEX_2023_PACKET_ID_ONBOARD
-            self.hid.send_feature(_pad([0x00, APEX_2023_PACKET_ID_INIT], APEX_PACKET_OUT))
+            self._optional_feature(_pad([0x00, APEX_2023_PACKET_ID_INIT], APEX_PACKET_OUT))
             log.debug("[%s] using Apex 2023/Gen3 protocol", self.name)
         else:
             self.reset_cmd = APEX_GEN1_PACKET_ID_ONBOARD
@@ -1355,7 +1416,10 @@ class ApexKeyboard(_SteelSeriesDriver):
 
     # ---- lighting -----------------------------------------------------------------------------
     def set_colors(self, colors: List[int]):
-        n = min(len(APEX_KEYS), len(colors), (self.direct_len - 3) // 4)
+        n = min(len(APEX_KEYS), (self.direct_len - 3) // 4)
+        everything = [0] * len(APEX_LED_NAMES)
+        for place, color in zip(self.keep, colors):
+            everything[place] = color
         if self.quirk >= APEX_GEN2:
             packet_id = (
                 APEX_2023_PACKET_ID_DIRECT_WIRELESS if self.pid in APEX_WIRELESS_PIDS else APEX_2023_PACKET_ID_DIRECT
@@ -1366,10 +1430,10 @@ class ApexKeyboard(_SteelSeriesDriver):
         buf[0x01] = packet_id
         buf[0x02] = n
         for i in range(n):
-            r, g, b = u32_to_rgb(colors[i])
+            r, g, b = u32_to_rgb(everything[i])
             buf[3 + i * 4 : 7 + i * 4] = bytes((APEX_KEYS[i], r, g, b))
         self.hid.send_feature(bytes(buf))
-        self.device.colors[: len(colors)] = list(colors)[: len(APEX_KEYS)]
+        self.device.colors[: len(colors)] = list(colors)[: len(self.keep)]
 
     def set_mode(self, mode: Mode, save: bool = False):
         self.device.active_mode = mode.index
@@ -1530,6 +1594,8 @@ APEX_M750_SLOTS: List[int] = [
     _M,
 ]
 assert len(APEX_M750_SLOTS) == 132
+# OpenRGB's table counts the number pad from five places further up the list of names than it is in
+APEX_M750_SLOTS = [v + 5 if 89 <= v <= 105 else v for v in APEX_M750_SLOTS]
 APEX_M_PACKET = 513
 
 
@@ -1552,9 +1618,9 @@ class ApexMKeyboard(_SteelSeriesDriver):
         self.device = self._make_device(modes, zones, names)
 
     def _enable_led_control(self):
-        self.hid.send_feature(_pad([0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x85], APEX_M_PACKET))
-        self.hid.send_feature(_pad([0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x00, 0xFF], APEX_M_PACKET))
-        self.hid.send_feature(
+        self._optional_feature(_pad([0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x85], APEX_M_PACKET))
+        self._optional_feature(_pad([0x00, 0x00, 0x00, 0x00, 0x03, 0x01, 0x00, 0xFF], APEX_M_PACKET))
+        self._optional_feature(
             _pad([0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x85, 0xFF], APEX_M_PACKET)
         )  # buf[7] keeps 0xFF from packet 2
 
@@ -1789,6 +1855,11 @@ class ArctisNova3Headset(_SteelSeriesDriver):
     type_name = "Headset"
     description = "SteelSeries Arctis Nova 3 Headset Device"
     REPORT_SIZE, APPLY_SIZE, REPORT_ID = 521, 64, 0x06
+    # The packet that makes a color show is, by other people's findings, also the one that stores it. So that an
+    # animation does not wear out the headset's memory, it is told a new color once a second at most.
+    MIN_GAP = 1.0
+    keepalive_interval = 1.0
+    needs_keepalive = False
     MODE_OFF, MODE_DIRECT, MODE_BREATHE, MODE_RAINBOW, MODE_ORANGE, MODE_BLUE = 0, 1, 2, 3, 4, 5
     SPEED_BYTES = {
         1: (0x30, 0x75),
@@ -1888,6 +1959,8 @@ class ArctisNova3Headset(_SteelSeriesDriver):
         ]
         names = ["Right", "Left"]
         self.device = self._make_device(modes, [Zone(0, "Nova 3", ZONE_LINEAR, 2, 2, 2, None, 0)], names)
+        self._sent_at = -self.MIN_GAP
+        self._waiting = False
 
     def _select_zone(self, zone_id: int, state: int):
         self.hid.write(_pad([self.REPORT_ID, 0xA5, 0x02 if zone_id == 0 else 0x01, state], self.APPLY_SIZE))
@@ -1941,12 +2014,23 @@ class ArctisNova3Headset(_SteelSeriesDriver):
 
     def set_colors(self, colors: List[int]):
         self.device.colors[: len(colors)] = list(colors)[:2]
+        self._waiting = time.monotonic() - self._sent_at < self.MIN_GAP
+        if not self._waiting:
+            self._update_both()
+
+    def _update_both(self):
+        self._waiting = False
         for zone in range(2):
             self._update_led(zone)
+        self._sent_at = time.monotonic()
+
+    def keepalive(self):
+        if self._waiting:  # the last color of an animation, or of a hand moving across the color wheel
+            self._update_both()
 
     def set_mode(self, mode: Mode, save: bool = False):
         self.device.active_mode = mode.index
-        self.set_colors(self.device.colors)
+        self._update_both()
         if save:
             self._apply_zone(0)
             self._apply_zone(1)
@@ -2106,8 +2190,10 @@ USB_IDS: List[Tuple[int, int]] = [(VID, pid) for pid in sorted(DEVICES)]
 
 
 def _matches(info: HidInfo, interface: int, usage_page: Optional[int]) -> bool:
-    if info.interface != interface:
+    if info.interface not in (interface, -1):
         return False
+    if info.interface == -1 and usage_page is None and interface != 0:
+        return False  # not a device with a single interface, and nothing to tell its interfaces apart by
     if usage_page is not None and info.descriptor:
         # OpenRGB's _IPU detectors also require usage page 0xFFC0; look for the "Usage Page (2 bytes)" item
         tag = bytes([0x06, usage_page & 0xFF, usage_page >> 8])

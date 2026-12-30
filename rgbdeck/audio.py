@@ -162,16 +162,21 @@ class Capture(threading.Thread):
         if cmd is None:
             self.error = available()[1]
             return
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        try:
-            while not self._stop_flag.is_set():
-                raw = self._proc.stdout.read(WINDOW * 2)
-                if not raw:
-                    self.error = "the sound server closed the stream"
-                    return
-                self.analyzer.feed(raw)
-        finally:
-            self._proc.terminate()
+        while not self._stop_flag.is_set():
+            started = time.monotonic()
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:  # waits for its end
+                self._proc = proc
+                try:
+                    while not self._stop_flag.is_set():
+                        raw = proc.stdout.read(WINDOW * 2)
+                        if not raw:
+                            break
+                        self.analyzer.feed(raw)
+                finally:
+                    proc.kill()
+            # the sound server was restarted, or the output it listened to went away: listen again
+            self.error = "the sound server closed the stream"
+            self._stop_flag.wait(1.0 if time.monotonic() - started > 5.0 else 5.0)
 
     def _run_windows(self):
         import soundcard

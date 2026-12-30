@@ -105,6 +105,7 @@ class Bus:
     key = ""  # stable for this card while the program runs
     label = ""  # for the log and the device's location
     name = ""  # the card's name, if the system knows it
+    silent = False  # it did not answer when it was asked what it is
     ids = (0, 0, 0, 0)  # PCI vendor, device, subsystem vendor, subsystem device
 
     def read_byte_data(self, addr: int, cmd: int) -> int:
@@ -374,6 +375,7 @@ def identify(bus: Bus) -> Optional[dict]:
         config = bytes(reg_read(bus, REG_CONFIG + i) for i in range(64))
     except DeviceError as e:
         log.info("%s: %s", card, e)
+        bus.silent = True  # no answer is not "nothing there": the driver may still be starting up
         return None
     count = config[CONFIG_LED_COUNT]
     log.info("%s: lighting controller %s, %d lights, config %s", card, version, count, config.hex())
@@ -508,6 +510,7 @@ class AsusGpu:
             return
         with self._cv:
             self._target = None  # colors still waiting belong to the look that is being replaced
+            self._cv.wait_for(lambda: not self._busy, 3.0)  # and so do those just being written: not after this
         color = mode.colors[0] if mode.colors else 0
         with self._line:
             self._direct = False
@@ -530,7 +533,8 @@ class AsusGpu:
 
 
 # What was found on each card, so that the questions are asked once and not at every rescan (a graphics card
-# is not plugged in or out while the program runs). None: looked, nothing there.
+# is not plugged in or out while the program runs). None: looked, nothing there. A card that gave no answer is
+# not in here; it is asked again at the next rescan.
 _known: Dict[str, Optional[dict]] = {}
 
 
@@ -540,9 +544,11 @@ def probe(found_buses: Optional[List[Bus]] = None) -> List[AsusGpu]:
         if not _wanted(bus.ids):
             bus.close()
             continue
+        found = _known.get(bus.key)
         if bus.key not in _known:
-            _known[bus.key] = identify(bus)
-        found = _known[bus.key]
+            found = identify(bus)
+            if not bus.silent:
+                _known[bus.key] = found
         if found is None:
             bus.close()
             continue

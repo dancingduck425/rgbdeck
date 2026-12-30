@@ -8,12 +8,13 @@ replaced by rgbdeck.hw.hidapi_backend, which offers the same surface on top of h
 
 from __future__ import annotations
 
+import errno
 import glob
 import os
 from typing import List, Optional
 
 from rgbdeck.hw.hidinfo import HidInfo
-from rgbdeck.models import DeviceError
+from rgbdeck.models import DeviceError, DeviceGone
 
 try:
     import fcntl
@@ -46,7 +47,8 @@ def enumerate_hid(vid: Optional[int] = None, pid: Optional[int] = None, with_des
     out = []
     for sysdir in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
         try:
-            uevent = open(os.path.join(sysdir, "device", "uevent")).read()
+            with open(os.path.join(sysdir, "device", "uevent"), encoding="utf-8", errors="replace") as f:
+                uevent = f.read()  # a device may call itself anything, valid UTF-8 or not
         except OSError:
             continue
         fields = dict(line.split("=", 1) for line in uevent.splitlines() if "=" in line)
@@ -59,66 +61,88 @@ def enumerate_hid(vid: Optional[int] = None, pid: Optional[int] = None, with_des
         if (vid is not None and v != vid) or (pid is not None and p != pid):
             continue
         name = fields.get("HID_NAME", "")
-        iface = -1
+        iface, instance = -1, ""
         try:
             real = os.path.realpath(os.path.join(sysdir, "device"))
+            instance = os.path.basename(real)
             # .../usb1/1-3/1-3:1.1/0003:046D:C33C.0005  -> interface 1
             parent = os.path.basename(os.path.dirname(real))
             if ":" in parent and "." in parent:
                 iface = int(parent.rsplit(".", 1)[1])
         except (OSError, ValueError):
             pass
-        try:
-            desc = open(os.path.join(sysdir, "device", "report_descriptor"), "rb").read()
-        except OSError:
-            desc = b""
-        out.append(HidInfo("/dev/" + os.path.basename(sysdir), v, p, name, iface, desc))
+        desc = b""
+        if with_descriptors:
+            try:
+                with open(os.path.join(sysdir, "device", "report_descriptor"), "rb") as f:
+                    desc = f.read()
+            except OSError:
+                pass
+        out.append(HidInfo("/dev/" + os.path.basename(sysdir), v, p, name, iface, desc, instance))
     return out
+
+
+GONE = (errno.ENODEV, errno.ENXIO, errno.ENOENT, errno.EBADF, errno.ESHUTDOWN)
 
 
 class HidDevice:
     def __init__(self, path: str):
         self.path = path
+        self.fd: Optional[int] = None
         try:
-            self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+            self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
         except OSError as e:
+            if e.errno in GONE:
+                raise DeviceGone(f"can't open {path}: {e.strerror}") from e
             raise DeviceError(
                 f"can't open {path}: {e.strerror}. Your user needs access to this device "
                 f"(install the udev rule from the RGB Deck folder)."
             ) from e
 
+    def _open_fd(self) -> int:
+        if self.fd is None:
+            raise DeviceGone(f"{self.path} is closed")
+        return self.fd
+
+    def _error(self, what: str, e: OSError) -> DeviceError:
+        kind = DeviceGone if e.errno in GONE else DeviceError
+        return kind(f"{what} {self.path} failed: {e.strerror}")
+
     def close(self):
-        if self.fd is not None:
+        fd, self.fd = self.fd, None
+        if fd is not None:
             try:
-                os.close(self.fd)
+                os.close(fd)
             except OSError:
                 pass
-            self.fd = None
 
     def write(self, data: bytes) -> int:
         try:
-            return os.write(self.fd, data)
+            return os.write(self._open_fd(), data)
         except OSError as e:
-            raise DeviceError(f"write to {self.path} failed: {e.strerror}") from e
+            raise self._error("write to", e) from e
+
+    def _readable(self, timeout: float) -> bool:
+        # poll(), not select(): select() cannot take descriptors above 1023
+        p = select.poll()
+        p.register(self._open_fd(), select.POLLIN)
+        return bool(p.poll(max(0, int(timeout * 1000 + 0.999))))
 
     def read(self, size: int = 64, timeout: float = 0.5) -> Optional[bytes]:
-        r, _, _ = select.select([self.fd], [], [], timeout)
-        if not r:
-            return None
         try:
-            return os.read(self.fd, size)
+            if not self._readable(timeout):
+                return None
+            return os.read(self._open_fd(), size)
         except BlockingIOError:
             return None
         except OSError as e:
-            raise DeviceError(f"read from {self.path} failed: {e.strerror}") from e
+            raise self._error("read from", e) from e
 
     def drain(self):
-        while True:
-            r, _, _ = select.select([self.fd], [], [], 0)
-            if not r:
-                return
+        """Throw away what has arrived but was not read. Bounded: a mouse being moved never falls silent."""
+        for _ in range(256):
             try:
-                if not os.read(self.fd, 256):
+                if not self._readable(0) or not os.read(self._open_fd(), 256):
                     return
             except (BlockingIOError, OSError):
                 return
@@ -126,17 +150,17 @@ class HidDevice:
     def send_feature(self, data: bytes):
         buf = bytearray(data)
         try:
-            fcntl.ioctl(self.fd, HIDIOCSFEATURE(len(buf)), buf, True)
+            fcntl.ioctl(self._open_fd(), HIDIOCSFEATURE(len(buf)), buf, True)
         except OSError as e:
-            raise DeviceError(f"feature report to {self.path} failed: {e.strerror}") from e
+            raise self._error("feature report to", e) from e
 
     def get_feature(self, report_id: int, size: int) -> bytes:
         buf = bytearray(size)
         buf[0] = report_id
         try:
-            fcntl.ioctl(self.fd, HIDIOCGFEATURE(size), buf, True)
+            fcntl.ioctl(self._open_fd(), HIDIOCGFEATURE(size), buf, True)
         except OSError as e:
-            raise DeviceError(f"feature read from {self.path} failed: {e.strerror}") from e
+            raise self._error("feature read from", e) from e
         return bytes(buf)
 
 

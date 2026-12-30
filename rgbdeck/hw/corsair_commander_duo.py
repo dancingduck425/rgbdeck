@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections import Counter
 from typing import List, Optional
 
 from rgbdeck.hw.hidinfo import parse_collections
@@ -77,6 +78,7 @@ PORT_DETECTED = 2
 
 
 class CommanderDuo:
+    resets_on_close = True  # close() hands the lights back to the device
     keepalive_interval = 8.0  # the hub falls back to its own lighting after 30-60 s of silence
 
     def __init__(self, path: str, name: str, hid: Optional[HidDevice] = None):
@@ -212,7 +214,7 @@ class CommanderDuo:
 
     # ---- what the app asks for --------------------------------------------------------
     def set_colors(self, colors: List[int]):
-        n = len(self.device.colors)
+        n = sum(self.counts)
         colors = (list(colors) + [0] * n)[:n]
         self.device.colors = colors
         if not n:
@@ -262,10 +264,14 @@ def probe() -> List[CommanderDuo]:
         if info.pid in PIDS:
             by_pid.setdefault(info.pid, []).append(info)
     for pid, infos in by_pid.items():
+        # every hub shows each interface number once (-1 = number unknown: take it for one hub)
+        hubs = max(Counter(i.interface for i in infos if i.interface >= 0).values(), default=1)
         for info in _candidates(infos):
+            if not hubs:
+                break
             try:
                 found.append(CommanderDuo(info.path, PIDS[pid]))
-                break  # one hub: the first interface that speaks the protocol
+                hubs -= 1  # one hub: the first interface that speaks the protocol
             except DeviceError as e:
                 log.info("%s at %s (interface %s) skipped: %s", PIDS[pid], info.path, info.interface, e)
             except Exception as e:  # noqa: BLE001
