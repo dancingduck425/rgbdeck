@@ -179,6 +179,25 @@ def alive(pid: int) -> bool:
         return True
 
 
+if sys.platform == "win32":  # looked up now: when it is needed, a stuck DLL may be blocking the loading of others
+    import ctypes as _ctypes
+
+    _k32 = _ctypes.WinDLL("kernel32")
+    _k32.GetCurrentProcess.restype = _ctypes.c_void_p
+    _k32.TerminateProcess.argtypes = [_ctypes.c_void_p, _ctypes.c_uint]
+
+
+def end_now(code: int = 0):
+    """End this very process on the spot.
+
+    On Windows os._exit() is not quite that: every library in the process still cleans up after itself. PySide then
+    destroys the windows that are left, which calls into a Python that is no longer there and crashes, and a library
+    may wait forever for a thread that has already been stopped."""
+    if sys.platform == "win32":
+        _k32.TerminateProcess(_k32.GetCurrentProcess(), code & 0xFFFFFFFF)
+    os._exit(code)
+
+
 def end_process(pid: int, wait: float = 5.0) -> bool:
     """End a process that does not react any more. True once it is gone."""
     if sys.platform == "win32":

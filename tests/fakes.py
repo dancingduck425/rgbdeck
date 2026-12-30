@@ -20,6 +20,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 import rgbdeck.app as A  # noqa: E402
 import rgbdeck.backend as B  # noqa: E402
 from rgbdeck.hw.hidinfo import HidInfo  # noqa: E402
+from rgbdeck.instance import end_now  # noqa: E402
 from rgbdeck.models import (  # noqa: E402
     MODE_COLORS_MODE_SPECIFIC,
     MODE_COLORS_PER_LED,
@@ -168,4 +169,4 @@ def finish():
     check(not crashes, f"nothing raised anywhere ({crashes[:3]})")
     print("\nALL PASSED" if not fails else "\nFAILURES: " + str(fails))
     sys.stdout.flush()
-    os._exit(1 if fails else 0)  # a fake device may still be "hanging" on purpose
+    end_now(1 if fails else 0)  # a fake device may still be "hanging" on purpose

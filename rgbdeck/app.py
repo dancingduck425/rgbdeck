@@ -295,7 +295,7 @@ def arm_exit_guard(limit: Optional[float] = None, code: int = 0):
             forget_control_file()
             logging.shutdown()
         finally:
-            os._exit(code)
+            instance.end_now(code)
 
     t = threading.Timer(limit or EXIT_LIMIT, force)
     t.daemon = True

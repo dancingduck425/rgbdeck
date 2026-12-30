@@ -259,10 +259,8 @@ check(w._anim_timer.isActive(), "a status device keeps the animation clock runni
 time.sleep(0.4)
 w._anim_tick()
 client.wait_idle()
-check(
-    painted.writes[-1] == [rgb_to_u32(255, 0, 0)] * 3 or painted.writes[-1][0] & 0xFF > 150,
-    f"hot CPU shows red ({painted.writes[-1]})",
-)
+# pure red, pulsing between 40 % and full: how bright it is just now depends on the moment
+check(all(100 <= c <= 255 for c in painted.writes[-1]), f"hot CPU shows red ({painted.writes[-1]})")
 n_same = len(painted.writes)
 w._anim_tick()
 client.wait_idle()
